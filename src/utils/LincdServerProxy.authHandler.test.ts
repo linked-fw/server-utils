@@ -1,9 +1,24 @@
 // `@_linked/core` is ESM-only with an `import`-conditional export map, which
-// jest's CJS resolver cannot follow. `Shape` is only used for an `instanceof`
-// check, so a virtual stub is enough.
+// jest's CJS resolver cannot follow. Proxy and JSONParser only need enough of
+// these modules to load; paths under test do not construct live shapes.
 jest.mock(
   '@_linked/core/shapes/Shape',
   () => ({ Shape: class Shape {} }),
+  { virtual: true }
+);
+jest.mock(
+  '@_linked/core/collections/ShapeSet',
+  () => ({ ShapeSet: class ShapeSet {} }),
+  { virtual: true }
+);
+jest.mock(
+  '@_linked/core/collections/CoreSet',
+  () => ({ CoreSet: class CoreSet {} }),
+  { virtual: true }
+);
+jest.mock(
+  '@_linked/core/utils/ShapeClass',
+  () => ({ getShapeClass: () => null }),
   { virtual: true }
 );
 

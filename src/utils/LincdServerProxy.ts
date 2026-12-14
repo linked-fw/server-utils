@@ -2,6 +2,7 @@ import { Shape } from '@_linked/core/shapes/Shape';
 import type { NodeReferenceValue } from '@_linked/core/utils/NodeReference';
 import { sharedState } from '@_linked/core/utils/sharedState';
 import { isLinkedInstance } from '@_linked/core/utils/linkedError';
+import { JSONParser } from './JSONParser.js';
 import { ServerCallError } from './ServerCallError.js';
 
 export { ServerCallError } from './ServerCallError.js';
@@ -260,9 +261,19 @@ export class LincdServerProxy {
       },
       0
     )
-      .then((res) => {
+      .then(async (res) => {
         if (res.ok) {
-          return res.json();
+          // Revive JSONWriter markers (`__dt`, `__s`, …) like fetchBackend.
+          // Parse failures still reject (this path always threw on bad JSON via
+          // `res.json()`); fetchBackend instead resolves `undefined`.
+          const text = await res.text();
+          try {
+            return JSONParser.parse<any>(text);
+          } catch (err) {
+            console.warn('Could not parse JSON from response: ', err);
+            console.warn('Response text: ', text);
+            throw err;
+          }
         } else {
           if (res.status === 401 || res.status === 403) {
             this.handleResponseAction(LincdServerProxy.UNAUTHENTICATED_ACTION);
@@ -272,7 +283,7 @@ export class LincdServerProxy {
         }
       })
       .then((json) => {
-        if (json.__action) {
+        if (json && json.__action) {
           this.handleResponseAction(json.__action);
         }
         return json;
@@ -537,7 +548,10 @@ export class LincdServerProxy {
           // message never reached anyone.
           const text = await res.text();
           try {
-            return JSON.parse(text);
+            // Pair with JSONWriter on the server: revive Date (`__dt`), Shape
+            // refs, and collections. Plain JSON.parse left `{__dt}` as objects
+            // and broke any UI that expected a Date.
+            return JSONParser.parse(text);
           } catch (err) {
             console.warn('Could not parse JSON from response: ', err);
             console.warn('Response text: ', text);
