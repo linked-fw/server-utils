@@ -65,11 +65,14 @@ export interface AuthHandler {
     call?: AuthCallContext
   ): Promise<boolean> | boolean;
   /**
-   * Called before a request goes out with default headers that differ from the ones it was
-   * made with (`made`): after `beforeRequest` changed them, and before a 401 is sent again.
-   * Resolve `true` to let the request out; anything else (`false`, a throw) means the current
-   * headers stand for someone else (another user signed in, or nobody): the request is then not
-   * sent and the caller gets a 401 (`statusText` `Session changed`, no unauthenticated action).
+   * Called before every request goes out (after `beforeRequest`, and before a 401 is sent
+   * again), with the default headers the call was made with (`made`) and the current ones. It is
+   * asked even when they are equal: a session kept in cookies changes without the headers.
+   * Resolve `true` to let the request out; anything else (`false`, a throw) means the request
+   * would go out for someone else (another user signed in, or nobody): it is then not sent and
+   * the caller gets a 401 (`statusText` `Session changed`, no unauthenticated action). If the
+   * headers changed while it was asked, it is asked again, up to 5 times, then refused; the
+   * hook itself must not change the default headers.
    * Without this hook such requests are sent. `call` is absent when an older copy of this
    * package in the same app sends the request; that copy never asks this hook.
    */
@@ -555,8 +558,12 @@ export class LincdServerProxy {
         console.warn('Auth handler onUnauthorized failed: ', err);
       }
     }
-    const again = retry && (await this.allowedRequest(handler, url, made, call, buildInit));
-    return again ? this.fetchWithRetry(url, again.init, retries) : res;
+    if (!retry) {
+      return res;
+    }
+    const again = await this.allowedRequest(handler, url, made, call, buildInit);
+    // a resend the handler refused never went out: answer as for a refused first send
+    return again ? this.fetchWithRetry(url, again.init, retries) : notSentResponse();
   }
 
   /**
@@ -574,7 +581,7 @@ export class LincdServerProxy {
   ): Promise<{ init: RequestInit; sent: Record<string, string> } | null> {
     for (let attempt = 0; attempt < 5; attempt++) {
       const current = { ...LincdServerProxy.defaultHeaders };
-      if (!handler.allowHeaders || sameHeaders(made, current)) {
+      if (!handler.allowHeaders) {
         return { init: buildInit(), sent: current };
       }
       let allowed = false;

@@ -103,7 +103,7 @@ describe('RT2 microtask gap: headers unchanged at the check are not re-read at s
     await Server.call('pkg', 'm').catch(() => {});
     assert.ok(!sentAs.includes('bob'), `sent as ${JSON.stringify(sentAs)}, asked ${JSON.stringify(asked)}`);
   });
-  it('CTRL: no sign-in -> sent as ada, never asked', async () => {
+  it('CTRL: no sign-in -> sent as ada, asked once', async () => {
     signInAs('ada');
     const asked = [];
     LincdServerProxy.setAuthHandler({
@@ -112,7 +112,7 @@ describe('RT2 microtask gap: headers unchanged at the check are not re-read at s
     });
     const sentAs = server([200]);
     await Server.call('pkg', 'm');
-    assert.deepEqual([sentAs, asked], [['ada'], []]);
+    assert.deepEqual([sentAs, asked], [['ada'], [1]]);
   });
 });
 
@@ -131,7 +131,7 @@ describe('RT3 made is captured synchronously at Server.call', () => {
   });
   it('CTRL: no switch -> sent as ada', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({ beforeRequest: async () => {}, allowHeaders: () => false });
+    LincdServerProxy.setAuthHandler({ beforeRequest: async () => {}, allowHeaders: (u, made, current) => userOf(made) === userOf(current) });
     const sentAs = server([200]);
     assert.deepEqual(await Server.call('pkg', { method: 'm', rejectOnError: true }), { ok: 1 });
     assert.deepEqual(sentAs, ['ada']);
@@ -230,13 +230,13 @@ describe('RT6 retries', () => {
     assert.deepEqual(await Server.call('pkg', 'm'), { ok: 1 });
     assert.deepEqual(sentAs, ['ada', 'ada']);
   });
-  it('onUnauthorized switches back to made headers -> resent without asking, as ada', async () => {
+  it('onUnauthorized switches back to made headers -> resent as ada, asked before each send', async () => {
     signInAs('ada');
     let asked = 0;
     LincdServerProxy.setAuthHandler({ beforeRequest: () => signInAs('ada-v2'), onUnauthorized: () => { signInAs('ada'); return true; }, allowHeaders: (u, m, c) => { asked++; return userOf(m) === userOf(c); } });
     const sentAs = server([401, 200]);
     assert.deepEqual(await Server.call('pkg', 'm'), { ok: 1 });
-    assert.deepEqual([sentAs, asked], [['ada-v2', 'ada'], 1]);
+    assert.deepEqual([sentAs, asked], [['ada-v2', 'ada'], 2]);
   });
   it('automatic in-flight resend to bob is refused; to ada-v2 allowed', async () => {
     signInAs('ada');

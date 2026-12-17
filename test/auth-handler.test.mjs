@@ -117,13 +117,29 @@ describe('auth handler: a request goes out only for the user it was made for', (
     assert.deepEqual(sentAs, ['ada-v2']);
   });
 
-  it('allowHeaders is not asked while the headers are unchanged', async () => {
+  it('allowHeaders is asked also while the headers are unchanged: the same user goes out', async () => {
     signInAs('ada');
     const log = [];
     LincdServerProxy.setAuthHandler(sameUserOnly(log));
-    server([200]);
+    const sentAs = server([200]);
     await send();
-    assert.deepEqual(log, []);
+    assert.deepEqual([sentAs, log.length], [['ada'], 1]);
+  });
+
+  it('a session that changed without the headers (cookies) is refused with unchanged headers', async () => {
+    // no Authorization header at all: the session lives in cookies and was ended meanwhile
+    let session = 1;
+    LincdServerProxy.setAuthHandler({
+      beforeRequest: (url, init, call) => {
+        call.session = session;
+        session = 2; // e.g. a sign-out while the call waited on a refresh
+      },
+      allowHeaders: (url, made, current, call) => call.session === session,
+    });
+    const sentAs = server([200]);
+    const res = await send();
+    assert.equal(res.status, 401);
+    assert.deepEqual(sentAs, []);
   });
 
   it('a failing allowHeaders keeps the request in', async () => {
@@ -163,8 +179,9 @@ describe('auth handler: a request goes out only for the user it was made for', (
     server([401, 200, 200]);
     await send();
     await send();
-    assert.equal(seen.length, 4);
-    assert.ok(seen[0] === seen[1] && seen[1] === seen[2], 'one context for the first call');
-    assert.notEqual(seen[3], seen[0], 'a new context for the second call');
+    // first call: beforeRequest, allowHeaders, onUnauthorized, allowHeaders; second: two more
+    assert.equal(seen.length, 6);
+    assert.ok(seen.slice(0, 4).every((c) => c === seen[0]), 'one context for the first call');
+    assert.ok(seen[4] === seen[5] && seen[4] !== seen[0], 'a new context for the second call');
   });
 });
