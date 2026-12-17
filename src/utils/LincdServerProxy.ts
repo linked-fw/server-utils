@@ -48,14 +48,43 @@ export interface AuthHandler {
    * Called before every request is sent. `init` is a preview of the request — to change what
    * is sent, change the default headers; the request's headers are built after this resolves.
    * A typical use is refreshing an access token that has already expired.
+   *
+   * `call` is a fresh object for each server call, passed to every hook of that call: the
+   * handler may keep there what it needs to recognise the call later (e.g. which session it
+   * was made for).
    */
-  beforeRequest?(url: string, init: RequestInit): Promise<void> | void;
+  beforeRequest?(url: string, init: RequestInit, call: AuthCallContext): Promise<void> | void;
   /**
    * Called when a request is answered with HTTP 401 (not 403). Resolve `true` to send the
    * request again, once, with the then-current default headers. The retried request's
    * response goes to the caller as is, so this is never called twice for one call.
    */
-  onUnauthorized?(url: string, response: Response): Promise<boolean> | boolean;
+  onUnauthorized?(
+    url: string,
+    response: Response,
+    call: AuthCallContext
+  ): Promise<boolean> | boolean;
+  /**
+   * Called before a request goes out with default headers that differ from the ones it was
+   * made with (`made`): after `beforeRequest` changed them, and before a 401 is sent again.
+   * Resolve `false` when the current headers stand for someone else (another user signed in,
+   * or nobody): the request is then not sent and the caller gets a 401. Without this hook such
+   * requests are sent.
+   */
+  allowHeaders?(
+    url: string,
+    made: Record<string, string>,
+    current: Record<string, string>,
+    call: AuthCallContext
+  ): Promise<boolean> | boolean;
+}
+
+/** Per-call state for an {@link AuthHandler}: one object per server call, shared by its hooks. */
+export type AuthCallContext = Record<string, unknown>;
+
+/** What a caller gets for a request the auth handler did not let out (see `allowHeaders`). */
+function notSentResponse(): Response {
+  return new Response(null, { status: 401, statusText: 'Session changed' });
 }
 
 function sameHeaders(a: Record<string, any>, b: Record<string, any>) {
@@ -473,7 +502,9 @@ export class LincdServerProxy {
    *
    * A 401 is retried at most once, and only when the handler asks for it — or, without asking,
    * when the default headers changed while the request was in flight: another call refreshed
-   * the session meanwhile, so the 401 is about headers that are already stale. The retry state
+   * the session meanwhile, so the 401 is about headers that are already stale. Whenever the
+   * headers differ from those the call was made with, the handler's `allowHeaders` decides
+   * whether the request may still go out (it must not go out as another user). The retry state
    * is local to this call, so concurrent calls cannot make each other loop; making concurrent
    * refreshes share one round trip is the handler's job.
    *
@@ -488,12 +519,18 @@ export class LincdServerProxy {
     if (!handler) {
       return this.fetchWithRetry(url, buildInit(), retries);
     }
+    const call: AuthCallContext = {};
+    // the headers the call was made with: a request is sent for whoever they stand for
+    const made = { ...LincdServerProxy.defaultHeaders };
     if (handler.beforeRequest) {
       try {
-        await handler.beforeRequest(url, buildInit());
+        await handler.beforeRequest(url, buildInit(), call);
       } catch (err) {
         console.warn('Auth handler beforeRequest failed: ', err);
       }
+    }
+    if (!(await this.headersAllowed(handler, url, made, call))) {
+      return notSentResponse();
     }
     const sentDefaults = { ...LincdServerProxy.defaultHeaders };
     const res = await this.fetchWithRetry(url, buildInit(), retries);
@@ -503,12 +540,33 @@ export class LincdServerProxy {
     let retry = !sameHeaders(sentDefaults, LincdServerProxy.defaultHeaders);
     if (!retry && handler.onUnauthorized) {
       try {
-        retry = (await handler.onUnauthorized(url, res)) === true;
+        retry = (await handler.onUnauthorized(url, res, call)) === true;
       } catch (err) {
         console.warn('Auth handler onUnauthorized failed: ', err);
       }
     }
-    return retry ? this.fetchWithRetry(url, buildInit(), retries) : res;
+    if (!retry || !(await this.headersAllowed(handler, url, made, call))) {
+      return res;
+    }
+    return this.fetchWithRetry(url, buildInit(), retries);
+  }
+
+  /** Whether the handler lets a request out with the current default headers (`allowHeaders`). */
+  private async headersAllowed(
+    handler: AuthHandler,
+    url: string,
+    made: Record<string, string>,
+    call: AuthCallContext
+  ): Promise<boolean> {
+    const current = { ...LincdServerProxy.defaultHeaders };
+    if (!handler.allowHeaders || sameHeaders(made, current)) return true;
+    try {
+      return (await handler.allowHeaders(url, made, current, call)) !== false;
+    } catch (err) {
+      // a failing check must not send a request on someone else's behalf
+      console.warn('Auth handler allowHeaders failed: ', err);
+      return false;
+    }
   }
 
   private async fetchBackend(

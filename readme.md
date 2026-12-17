@@ -52,6 +52,10 @@ Server.setAuthHandler({
   async onUnauthorized(url, response) {
     return refresh();
   },
+  // the headers changed since the call was made: may it still go out with the current ones?
+  allowHeaders(url, made, current) {
+    return userOf(made) === userOf(current);
+  },
 });
 ```
 
@@ -59,8 +63,10 @@ Server.setAuthHandler({
 - **`init` is a preview.** To change what is sent, change the default headers.
 - **401 only.** A 403 means the caller is known and not allowed; refreshing does not help, so it is not passed to `onUnauthorized`.
 - **At most one retry per call.** The retry's response goes to the caller as is: a second 401 is not passed to `onUnauthorized` again. If the default headers changed while the request was in flight (another call refreshed meanwhile), a 401 is retried once without asking.
+- **A request goes out only for whom it was made.** server-utils records the default headers when a call is made. If they differ when the request is about to go out (after `beforeRequest`, or before a 401 is sent again), it asks `allowHeaders(url, made, current, call)`; `false` means the current headers stand for someone else, and the caller gets a 401 (`statusText` `Session changed`) instead of a request sent as another user. Without `allowHeaders` such requests are sent, as before.
+- **Per-call context.** Each hook gets a last argument `call`, one object per server call: keep there what identifies the call (e.g. the session it was made in).
 - **Concurrency.** Retry state belongs to each call. Making concurrent refreshes share one round trip is the handler's job.
-- **A throwing hook** is logged and treated as "no change" / "do not retry"; the call goes on.
+- **A throwing hook** is logged and treated as "no change" / "do not retry"; the call goes on. A throwing `allowHeaders` counts as `false`.
 - **Response actions are not retried.** A provider that answers `200` with a response action (for example `@_linked/auth`'s `ENFORCE_SIGNIN`) has already run, and may have written something before deciding the caller is not signed in, so sending the request again is not safe. Response actions keep going to `Server.registerActionHandler`.
 
 `callCustomShapeMethod` sends the default headers, except `Content-Type` (its body is often `FormData`, which needs the browser to set the boundary). Headers passed to it win. Its body is sent again on a retry, so use a body that can be (a string, `FormData`, a `Blob`), not a stream.
