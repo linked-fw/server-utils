@@ -45,16 +45,17 @@ import { Server } from '@_linked/server-utils/utils/Server';
 
 Server.setAuthHandler({
   // before every request: e.g. refresh a token that has already expired
-  async beforeRequest(url, init) {
+  async beforeRequest(url, init, call) {
+    call.session ??= currentSession(); // the session this call is made in
     if (tokenExpired()) await refresh(); // refresh() calls Server.addDefaultHeaders(...)
   },
   // after a 401: resolve true to send the request again, once, with the current default headers
   async onUnauthorized(url, response) {
     return refresh();
   },
-  // before each request goes out: may it, with the current headers, for whom the call was made?
-  allowHeaders(url, made, current) {
-    return userOf(made) === userOf(current);
+  // before each request goes out: is it still the session the call was made in?
+  allowHeaders(url, call) {
+    return call.session === currentSession();
   },
 });
 ```
@@ -63,7 +64,7 @@ Server.setAuthHandler({
 - **`init` is a preview.** To change what is sent, change the default headers.
 - **401 only.** A 403 means the caller is known and not allowed; refreshing does not help, so it is not passed to `onUnauthorized`.
 - **At most one retry per call.** The retry's response goes to the caller as is: a second 401 is not passed to `onUnauthorized` again. If the default headers changed while the request was in flight (another call refreshed meanwhile), a 401 is retried once without asking.
-- **A request goes out only for whom it was made.** server-utils records the default headers when a call is made. Before each request goes out (after `beforeRequest`, and before a 401 is sent again) it asks `allowHeaders(url, made, current, call)`, also when the headers are unchanged, since a session kept in cookies changes without them. Anything but `true` means the request would go out for someone else, and the caller gets a 401 (`statusText` `Session changed`) instead. An approved request is built from the headers that were approved; if they changed during the check, it is checked again, up to 5 times, then refused, so the hook must not change the default headers itself. Without `allowHeaders` such requests are sent, as before. A request refused this way does not fire the unauthenticated action. An older copy of this package in the same app shares the handler but never asks `allowHeaders` and passes no `call`.
+- **A request goes out only for whom it was made.** Before each request goes out (after `beforeRequest`, and before a 401 is sent again) server-utils asks `allowHeaders(url, call)`, also when the headers are unchanged, since a session kept in cookies changes without them. Anything but `true` means the request would go out for someone else, and the caller gets a 401 (`statusText` `Session changed`) instead. An approved request is built from the headers that were approved; if they changed during the check, it is checked again, up to 5 times, then refused, so the hook must not change the default headers itself. Without `allowHeaders` such requests are sent, as before. A request refused this way does not fire the unauthenticated action. An older copy of this package in the same app shares the handler but never asks `allowHeaders` and passes no `call` to the other hooks.
 - **Per-call context.** Each hook gets a last argument `call`, one object per server call: keep there what identifies the call (e.g. the session it was made in).
 - **Concurrency.** Retry state belongs to each call. Making concurrent refreshes share one round trip is the handler's job.
 - **A throwing hook** is logged and treated as "no change" / "do not retry"; the call goes on. A throwing `allowHeaders` counts as `false`.

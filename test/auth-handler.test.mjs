@@ -18,6 +18,25 @@ afterEach(() => {
 const signInAs = (who) => LincdServerProxy.addDefaultHeaders({ Authorization: `Bearer ${who}` });
 
 /**
+ * These probes decide by headers: the handler records the headers a call was made with in
+ * `call` (in `beforeRequest`) and compares them with the current default headers.
+ */
+function byHeaders(handler) {
+  if (!handler?.allowHeaders) return handler;
+  const { beforeRequest, allowHeaders } = handler;
+  return {
+    ...handler,
+    beforeRequest(url, init, call) {
+      call.made ??= { ...LincdServerProxy.defaultHeaders };
+      return beforeRequest?.(url, init, call);
+    },
+    allowHeaders: (url, call) =>
+      allowHeaders(url, { ...call.made }, { ...LincdServerProxy.defaultHeaders }, call),
+  };
+}
+const setHandler = (handler) => LincdServerProxy.setAuthHandler(byHeaders(handler));
+
+/**
  * A fake server: answers each request with the next status; `during(n)` runs while request n is
  * in flight (to change the headers meanwhile). Records who each request was sent as.
  */
@@ -51,7 +70,7 @@ const sameUserOnly = (log = []) => ({
 describe('auth handler: a request goes out only for the user it was made for', () => {
   it('a 401 is not resent when another user signed in meanwhile', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler(sameUserOnly());
+    setHandler(sameUserOnly());
     const sentAs = server([401, 200], { 0: () => signInAs('bob') });
     const res = await send();
     assert.equal(res.status, 401);
@@ -60,7 +79,7 @@ describe('auth handler: a request goes out only for the user it was made for', (
 
   it('control: a 401 is resent when the same user got a new token meanwhile', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler(sameUserOnly());
+    setHandler(sameUserOnly());
     const sentAs = server([401, 200], { 0: () => signInAs('ada-v2') });
     const res = await send();
     assert.equal(res.status, 200);
@@ -69,7 +88,7 @@ describe('auth handler: a request goes out only for the user it was made for', (
 
   it('a 401 is not resent when the user signed out meanwhile', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler(sameUserOnly());
+    setHandler(sameUserOnly());
     const sentAs = server([401, 200], { 0: () => LincdServerProxy.removeDefaultHeaders('Authorization') });
     const res = await send();
     assert.equal(res.status, 401);
@@ -79,7 +98,7 @@ describe('auth handler: a request goes out only for the user it was made for', (
   it('a refresh after a 401 that comes back as another user does not resend the call', async () => {
     signInAs('ada');
     const handler = { ...sameUserOnly(), onUnauthorized: () => (signInAs('bob'), true) };
-    LincdServerProxy.setAuthHandler(handler);
+    setHandler(handler);
     const sentAs = server([401, 200]);
     const res = await send();
     assert.equal(res.status, 401);
@@ -89,7 +108,7 @@ describe('auth handler: a request goes out only for the user it was made for', (
   it('control: a refresh after a 401 for the same user resends the call', async () => {
     signInAs('ada');
     const handler = { ...sameUserOnly(), onUnauthorized: () => (signInAs('ada-v2'), true) };
-    LincdServerProxy.setAuthHandler(handler);
+    setHandler(handler);
     const sentAs = server([401, 200]);
     const res = await send();
     assert.equal(res.status, 200);
@@ -99,7 +118,7 @@ describe('auth handler: a request goes out only for the user it was made for', (
   it('a request is not sent at all when beforeRequest switched to another user', async () => {
     signInAs('ada');
     const handler = { ...sameUserOnly(), beforeRequest: () => signInAs('bob') };
-    LincdServerProxy.setAuthHandler(handler);
+    setHandler(handler);
     const sentAs = server([200]);
     const res = await send();
     assert.equal(res.status, 401);
@@ -110,7 +129,7 @@ describe('auth handler: a request goes out only for the user it was made for', (
   it('control: a request is sent when beforeRequest refreshed the same user', async () => {
     signInAs('ada');
     const handler = { ...sameUserOnly(), beforeRequest: () => signInAs('ada-v2') };
-    LincdServerProxy.setAuthHandler(handler);
+    setHandler(handler);
     const sentAs = server([200]);
     const res = await send();
     assert.equal(res.status, 200);
@@ -120,7 +139,7 @@ describe('auth handler: a request goes out only for the user it was made for', (
   it('allowHeaders is asked also while the headers are unchanged: the same user goes out', async () => {
     signInAs('ada');
     const log = [];
-    LincdServerProxy.setAuthHandler(sameUserOnly(log));
+    setHandler(sameUserOnly(log));
     const sentAs = server([200]);
     await send();
     assert.deepEqual([sentAs, log.length], [['ada'], 1]);
@@ -129,7 +148,7 @@ describe('auth handler: a request goes out only for the user it was made for', (
   it('a session that changed without the headers (cookies) is refused with unchanged headers', async () => {
     // no Authorization header at all: the session lives in cookies and was ended meanwhile
     let session = 1;
-    LincdServerProxy.setAuthHandler({
+    setHandler({
       beforeRequest: (url, init, call) => {
         call.session = session;
         session = 2; // e.g. a sign-out while the call waited on a refresh
@@ -144,7 +163,7 @@ describe('auth handler: a request goes out only for the user it was made for', (
 
   it('a failing allowHeaders keeps the request in', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({
+    setHandler({
       beforeRequest: () => signInAs('bob'),
       allowHeaders: () => {
         throw new Error('broken');
@@ -158,7 +177,7 @@ describe('auth handler: a request goes out only for the user it was made for', (
 
   it('without allowHeaders a handler keeps the earlier behaviour (resend on changed headers)', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({});
+    setHandler({});
     const sentAs = server([401, 200], { 0: () => signInAs('bob') });
     const res = await send();
     assert.equal(res.status, 200);
@@ -168,7 +187,7 @@ describe('auth handler: a request goes out only for the user it was made for', (
   it('every hook of one call gets the same call context, a new one per call', async () => {
     signInAs('ada');
     const seen = [];
-    LincdServerProxy.setAuthHandler({
+    setHandler({
       beforeRequest: (url, init, call) => {
         call.madeFor = 'ada';
         seen.push(call);

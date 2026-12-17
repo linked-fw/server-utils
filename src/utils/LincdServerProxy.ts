@@ -66,22 +66,18 @@ export interface AuthHandler {
   ): Promise<boolean> | boolean;
   /**
    * Called before every request goes out (after `beforeRequest`, and before a 401 is sent
-   * again), with the default headers the call was made with (`made`) and the current ones. It is
-   * asked even when they are equal: a session kept in cookies changes without the headers.
+   * again), also when the default headers did not change: a session kept in cookies changes
+   * without them. Use `call` to recognise the session the call was made in (record it in
+   * `beforeRequest`; the current headers are `LincdServerProxy.defaultHeaders`).
    * Resolve `true` to let the request out; anything else (`false`, a throw) means the request
    * would go out for someone else (another user signed in, or nobody): it is then not sent and
    * the caller gets a 401 (`statusText` `Session changed`, no unauthenticated action). If the
    * headers changed while it was asked, it is asked again, up to 5 times, then refused; the
    * hook itself must not change the default headers.
-   * Without this hook such requests are sent. `call` is absent when an older copy of this
-   * package in the same app sends the request; that copy never asks this hook.
+   * Without this hook such requests are sent. An older copy of this package in the same app
+   * never asks this hook.
    */
-  allowHeaders?(
-    url: string,
-    made: Record<string, string>,
-    current: Record<string, string>,
-    call?: AuthCallContext
-  ): Promise<boolean> | boolean;
+  allowHeaders?(url: string, call: AuthCallContext): Promise<boolean> | boolean;
 }
 
 /** Per-call state for an {@link AuthHandler}: one object per server call, shared by its hooks. */
@@ -515,9 +511,9 @@ export class LincdServerProxy {
    *
    * A 401 is retried at most once, and only when the handler asks for it — or, without asking,
    * when the default headers changed while the request was in flight: another call refreshed
-   * the session meanwhile, so the 401 is about headers that are already stale. Whenever the
-   * headers differ from those the call was made with, the handler's `allowHeaders` decides
-   * whether the request may still go out (it must not go out as another user). The retry state
+   * the session meanwhile, so the 401 is about headers that are already stale. Before every
+   * send the handler's `allowHeaders` decides whether the request may still go out (it must
+   * not go out as another user). The retry state
    * is local to this call, so concurrent calls cannot make each other loop; making concurrent
    * refreshes share one round trip is the handler's job.
    *
@@ -533,8 +529,6 @@ export class LincdServerProxy {
       return this.fetchWithRetry(url, buildInit(), retries);
     }
     const call: AuthCallContext = {};
-    // the headers the call was made with: a request is sent for whoever they stand for
-    const made = { ...LincdServerProxy.defaultHeaders };
     if (handler.beforeRequest) {
       try {
         await handler.beforeRequest(url, buildInit(), call);
@@ -542,7 +536,7 @@ export class LincdServerProxy {
         console.warn('Auth handler beforeRequest failed: ', err);
       }
     }
-    const first = await this.allowedRequest(handler, url, made, call, buildInit);
+    const first = await this.allowedRequest(handler, url, call, buildInit);
     if (!first) {
       return notSentResponse();
     }
@@ -561,7 +555,7 @@ export class LincdServerProxy {
     if (!retry) {
       return res;
     }
-    const again = await this.allowedRequest(handler, url, made, call, buildInit);
+    const again = await this.allowedRequest(handler, url, call, buildInit);
     // a resend the handler refused never went out: answer as for a refused first send
     return again ? this.fetchWithRetry(url, again.init, retries) : notSentResponse();
   }
@@ -575,7 +569,6 @@ export class LincdServerProxy {
   private async allowedRequest(
     handler: AuthHandler,
     url: string,
-    made: Record<string, string>,
     call: AuthCallContext,
     buildInit: () => RequestInit
   ): Promise<{ init: RequestInit; sent: Record<string, string> } | null> {
@@ -586,8 +579,7 @@ export class LincdServerProxy {
       }
       let allowed = false;
       try {
-        // copies: what the handler does with them cannot change what is checked or sent
-        allowed = (await handler.allowHeaders(url, { ...made }, { ...current }, call)) === true;
+        allowed = (await handler.allowHeaders(url, call)) === true;
       } catch (err) {
         // a failing check must not send a request on someone else's behalf
         console.warn('Auth handler allowHeaders failed: ', err);

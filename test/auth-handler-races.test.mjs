@@ -20,6 +20,25 @@ afterEach(() => {
   LincdServerProxy.actionHandlers.delete(LincdServerProxy.UNAUTHENTICATED_ACTION);
 });
 const signInAs = (who) => LincdServerProxy.addDefaultHeaders({ Authorization: `Bearer ${who}` });
+
+/**
+ * These probes decide by headers: the handler records the headers a call was made with in
+ * `call` (in `beforeRequest`) and compares them with the current default headers.
+ */
+function byHeaders(handler) {
+  if (!handler?.allowHeaders) return handler;
+  const { beforeRequest, allowHeaders } = handler;
+  return {
+    ...handler,
+    beforeRequest(url, init, call) {
+      call.made ??= { ...LincdServerProxy.defaultHeaders };
+      return beforeRequest?.(url, init, call);
+    },
+    allowHeaders: (url, call) =>
+      allowHeaders(url, { ...call.made }, { ...LincdServerProxy.defaultHeaders }, call),
+  };
+}
+const setHandler = (handler) => LincdServerProxy.setAuthHandler(byHeaders(handler));
 const signOut = () => LincdServerProxy.removeDefaultHeaders('Authorization');
 const tick = (ms = 5) => new Promise((r) => setTimeout(r, ms));
 function server(statuses, during = {}) {
@@ -40,7 +59,7 @@ describe('RT1 TOCTOU: async allowHeaders approves a snapshot, the request is bui
   it('NEG first send: bob signs in while allowHeaders (async) is deciding on ada-v2 -> must not go out as bob', async () => {
     signInAs('ada');
     const asked = [];
-    LincdServerProxy.setAuthHandler({
+    setHandler({
       beforeRequest: () => signInAs('ada-v2'),
       allowHeaders: async (u, made, current) => {
         asked.push([userOf(made), userOf(current)]);
@@ -58,7 +77,7 @@ describe('RT1 TOCTOU: async allowHeaders approves a snapshot, the request is bui
   });
   it('CTRL first send: no switch during the check -> sent as ada-v2', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({
+    setHandler({
       beforeRequest: () => signInAs('ada-v2'),
       allowHeaders: async (u, made, current) => { await tick(); return userOf(made) === userOf(current); },
     });
@@ -68,7 +87,7 @@ describe('RT1 TOCTOU: async allowHeaders approves a snapshot, the request is bui
   });
   it('NEG 401 resend: bob signs in while allowHeaders (async) decides the resend -> must not be resent as bob', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({
+    setHandler({
       onUnauthorized: () => { signInAs('ada-v2'); return true; },
       allowHeaders: async (u, made, current) => { await tick(); return userOf(made) === userOf(current); },
     });
@@ -80,7 +99,7 @@ describe('RT1 TOCTOU: async allowHeaders approves a snapshot, the request is bui
   });
   it('CTRL 401 resend: refreshed same user -> resent as ada-v2', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({
+    setHandler({
       onUnauthorized: () => { signInAs('ada-v2'); return true; },
       allowHeaders: async (u, made, current) => { await tick(); return userOf(made) === userOf(current); },
     });
@@ -94,7 +113,7 @@ describe('RT2 microtask gap: headers unchanged at the check are not re-read at s
   it('NEG: a sign-in continuation queued as a microtask during the check -> never sent as bob', async () => {
     signInAs('ada');
     const asked = [];
-    LincdServerProxy.setAuthHandler({
+    setHandler({
       // a no-op refresh that does not change headers (token still fresh)
       beforeRequest: () => { queueMicrotask(() => queueMicrotask(() => signInAs('bob'))); },
       allowHeaders: (u, made, current) => { asked.push(userOf(current)); return userOf(made) === userOf(current); },
@@ -106,7 +125,7 @@ describe('RT2 microtask gap: headers unchanged at the check are not re-read at s
   it('CTRL: no sign-in -> sent as ada, asked once', async () => {
     signInAs('ada');
     const asked = [];
-    LincdServerProxy.setAuthHandler({
+    setHandler({
       beforeRequest: () => {},
       allowHeaders: (u, made, current) => { asked.push(1); return true; },
     });
@@ -119,7 +138,7 @@ describe('RT2 microtask gap: headers unchanged at the check are not re-read at s
 describe('RT3 made is captured synchronously at Server.call', () => {
   it('NEG: bob signs in synchronously right after Server.call(ada) -> refused, not sent', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({
+    setHandler({
       beforeRequest: async () => {},
       allowHeaders: (u, made, current) => userOf(made) === userOf(current),
     });
@@ -131,7 +150,7 @@ describe('RT3 made is captured synchronously at Server.call', () => {
   });
   it('CTRL: no switch -> sent as ada', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({ beforeRequest: async () => {}, allowHeaders: (u, made, current) => userOf(made) === userOf(current) });
+    setHandler({ beforeRequest: async () => {}, allowHeaders: (u, made, current) => userOf(made) === userOf(current) });
     const sentAs = server([200]);
     assert.deepEqual(await Server.call('pkg', { method: 'm', rejectOnError: true }), { ok: 1 });
     assert.deepEqual(sentAs, ['ada']);
@@ -141,7 +160,7 @@ describe('RT3 made is captured synchronously at Server.call', () => {
 describe('RT4 not-sent 401 through each caller', () => {
   const refuse = () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({ beforeRequest: () => signInAs('bob'), allowHeaders: (u, m, c) => userOf(m) === userOf(c) });
+    setHandler({ beforeRequest: () => signInAs('bob'), allowHeaders: (u, m, c) => userOf(m) === userOf(c) });
   };
   it('fetchBackend default: rejects "Not authenticated: 401 Session changed" without the unauthenticated action', async () => {
     refuse(); const sentAs = server([200]); let fired = 0;
@@ -167,7 +186,7 @@ describe('RT4 not-sent 401 through each caller', () => {
   });
   it('CTRL callCustomShapeMethod same user -> sent', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({ beforeRequest: () => signInAs('ada-v2'), allowHeaders: (u, m, c) => userOf(m) === userOf(c) });
+    setHandler({ beforeRequest: () => signInAs('ada-v2'), allowHeaders: (u, m, c) => userOf(m) === userOf(c) });
     const sentAs = server([200]);
     const shape = { name: 'S', shape: { id: 'https://data.lincd.org/module/pkg/shape/s' }, packageName: 'pkg' };
     assert.deepEqual(await proxy().callCustomShapeMethod(shape, 'POST', 'm', 'b'), { ok: 1 });
@@ -178,21 +197,21 @@ describe('RT4 not-sent 401 through each caller', () => {
 describe('RT5 allowHeaders fail-open/closed edges', () => {
   it('NEG-ish: an async allowHeaders that forgets to return (undefined) is refused', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({ beforeRequest: () => signInAs('bob'), allowHeaders: async (u, m, c) => { if (userOf(m) === userOf(c)) return true; } });
+    setHandler({ beforeRequest: () => signInAs('bob'), allowHeaders: async (u, m, c) => { if (userOf(m) === userOf(c)) return true; } });
     const sentAs = server([200]);
     await Server.call('pkg', 'm').catch(() => {});
     assert.deepEqual(sentAs, []); // only an explicit true lets a request out
   });
   it('throwing allowHeaders refuses (fail closed)', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({ beforeRequest: () => signInAs('bob'), allowHeaders: () => { throw new Error('x'); } });
+    setHandler({ beforeRequest: () => signInAs('bob'), allowHeaders: () => { throw new Error('x'); } });
     const sentAs = server([200]);
     await assert.rejects(Server.call('pkg', 'm'));
     assert.deepEqual(sentAs, []);
   });
   it('beforeRequest switches user then throws -> still refused', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({ beforeRequest: () => { signInAs('bob'); throw new Error('x'); }, allowHeaders: (u, m, c) => userOf(m) === userOf(c) });
+    setHandler({ beforeRequest: () => { signInAs('bob'); throw new Error('x'); }, allowHeaders: (u, m, c) => userOf(m) === userOf(c) });
     const sentAs = server([200]);
     await assert.rejects(Server.call('pkg', 'm'));
     assert.deepEqual(sentAs, []);
@@ -200,7 +219,7 @@ describe('RT5 allowHeaders fail-open/closed edges', () => {
   it('sign-out (header removed) asks and refuses; header set to undefined also asks', async () => {
     signInAs('ada');
     const asked = [];
-    LincdServerProxy.setAuthHandler({ beforeRequest: () => signOut(), allowHeaders: (u, m, c) => { asked.push(userOf(c)); return userOf(m) === userOf(c); } });
+    setHandler({ beforeRequest: () => signOut(), allowHeaders: (u, m, c) => { asked.push(userOf(c)); return userOf(m) === userOf(c); } });
     const sentAs = server([200]);
     await assert.rejects(Server.call('pkg', 'm'));
     assert.deepEqual([sentAs, asked], [[], [null]]);
@@ -208,24 +227,17 @@ describe('RT5 allowHeaders fail-open/closed edges', () => {
   it('CTRL: non-auth header change (Accept-Language) asks, same user allowed', async () => {
     signInAs('ada');
     const asked = [];
-    LincdServerProxy.setAuthHandler({ beforeRequest: () => LincdServerProxy.addDefaultHeaders({ 'Accept-Language': 'nl' }), allowHeaders: (u, m, c) => { asked.push(c['Accept-Language']); return userOf(m) === userOf(c); } });
+    setHandler({ beforeRequest: () => LincdServerProxy.addDefaultHeaders({ 'Accept-Language': 'nl' }), allowHeaders: (u, m, c) => { asked.push(c['Accept-Language']); return userOf(m) === userOf(c); } });
     const sentAs = server([200]);
     assert.deepEqual(await Server.call('pkg', 'm'), { ok: 1 });
     assert.deepEqual([sentAs, asked], [['ada'], ['nl']]);
-  });
-  it('made/current are copies: mutating them in allowHeaders does not change what is sent', async () => {
-    signInAs('ada');
-    LincdServerProxy.setAuthHandler({ beforeRequest: () => signInAs('ada-v2'), allowHeaders: (u, m, c) => { c.Authorization = 'Bearer mallory'; return true; } });
-    const sentAs = server([200]);
-    await Server.call('pkg', 'm');
-    assert.deepEqual(sentAs, ['ada-v2']);
   });
 });
 
 describe('RT6 retries', () => {
   it('network 503 retry inside fetchWithRetry reuses the checked headers even if bob signs in during backoff', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({ allowHeaders: (u, m, c) => userOf(m) === userOf(c) });
+    setHandler({ allowHeaders: (u, m, c) => userOf(m) === userOf(c) });
     const sentAs = server([503, 200], { 0: () => signInAs('bob') });
     assert.deepEqual(await Server.call('pkg', 'm'), { ok: 1 });
     assert.deepEqual(sentAs, ['ada', 'ada']);
@@ -233,14 +245,14 @@ describe('RT6 retries', () => {
   it('onUnauthorized switches back to made headers -> resent as ada, asked before each send', async () => {
     signInAs('ada');
     let asked = 0;
-    LincdServerProxy.setAuthHandler({ beforeRequest: () => signInAs('ada-v2'), onUnauthorized: () => { signInAs('ada'); return true; }, allowHeaders: (u, m, c) => { asked++; return userOf(m) === userOf(c); } });
+    setHandler({ beforeRequest: () => signInAs('ada-v2'), onUnauthorized: () => { signInAs('ada'); return true; }, allowHeaders: (u, m, c) => { asked++; return userOf(m) === userOf(c); } });
     const sentAs = server([401, 200]);
     assert.deepEqual(await Server.call('pkg', 'm'), { ok: 1 });
     assert.deepEqual([sentAs, asked], [['ada-v2', 'ada'], 2]);
   });
   it('automatic in-flight resend to bob is refused; to ada-v2 allowed', async () => {
     signInAs('ada');
-    LincdServerProxy.setAuthHandler({ allowHeaders: (u, m, c) => userOf(m) === userOf(c) });
+    setHandler({ allowHeaders: (u, m, c) => userOf(m) === userOf(c) });
     let sentAs = server([401, 200], { 0: () => signInAs('bob') });
     await assert.rejects(Server.call('pkg', 'm'));
     assert.deepEqual(sentAs, ['ada']);
