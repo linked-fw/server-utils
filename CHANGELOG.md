@@ -1,5 +1,14 @@
 # @\_linked/server-utils
 
+## 2.1.1
+
+### Patch Changes
+
+- [#133](https://github.com/linked-fw/server-utils/pull/133) [`b9f2da6`](https://github.com/linked-fw/server-utils/commit/b9f2da6d2e9f11a4ab8496fdbe17f671f1cb7a79) Thanks [@abdipramana](https://github.com/abdipramana)! - Parse `Server.call`, `callCustomShapeMethod` and `initFrontend` payloads with
+  `JSONParser`, so values the server writes with `JSONWriter` arrive typed:
+  `Date`s, shapes and collections instead of `{__dt}`, `{__s}` and `{__type}`
+  objects.
+
 ## 2.1.0
 
 ### Minor Changes
