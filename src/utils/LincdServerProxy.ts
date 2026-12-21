@@ -2,6 +2,7 @@ import { Shape } from '@_linked/core/shapes/Shape';
 import type { NodeReferenceValue } from '@_linked/core/utils/NodeReference';
 import { sharedState } from '@_linked/core/utils/sharedState';
 import { isLinkedInstance } from '@_linked/core/utils/linkedError';
+import { JSONParser } from './JSONParser.js';
 import { ServerCallError } from './ServerCallError.js';
 
 export { ServerCallError } from './ServerCallError.js';
@@ -298,9 +299,10 @@ export class LincdServerProxy {
       },
       0
     )
-      .then((res) => {
+      .then(async (res) => {
         if (res.ok) {
-          return res.json();
+          // The server writes responses with JSONWriter.
+          return JSONParser.parse<any>(await res.text());
         } else {
           if ((res.status === 401 || res.status === 403) && !wasNotSent(res)) {
             this.handleResponseAction(LincdServerProxy.UNAUTHENTICATED_ACTION);
@@ -310,7 +312,7 @@ export class LincdServerProxy {
         }
       })
       .then((json) => {
-        if (json.__action) {
+        if (json?.__action) {
           this.handleResponseAction(json.__action);
         }
         return json;
@@ -620,7 +622,8 @@ export class LincdServerProxy {
           // message never reached anyone.
           const text = await res.text();
           try {
-            return JSON.parse(text);
+            // The server writes responses with JSONWriter.
+            return JSONParser.parse(text);
           } catch (err) {
             console.warn('Could not parse JSON from response: ', err);
             console.warn('Response text: ', text);
