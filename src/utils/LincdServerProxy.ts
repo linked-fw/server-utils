@@ -263,17 +263,8 @@ export class LincdServerProxy {
     )
       .then(async (res) => {
         if (res.ok) {
-          // Revive JSONWriter markers (`__dt`, `__s`, …) like fetchBackend.
-          // Parse failures still reject (this path always threw on bad JSON via
-          // `res.json()`); fetchBackend instead resolves `undefined`.
-          const text = await res.text();
-          try {
-            return JSONParser.parse<any>(text);
-          } catch (err) {
-            console.warn('Could not parse JSON from response: ', err);
-            console.warn('Response text: ', text);
-            throw err;
-          }
+          // The server writes responses with JSONWriter.
+          return JSONParser.parse<any>(await res.text());
         } else {
           if (res.status === 401 || res.status === 403) {
             this.handleResponseAction(LincdServerProxy.UNAUTHENTICATED_ACTION);
@@ -283,7 +274,7 @@ export class LincdServerProxy {
         }
       })
       .then((json) => {
-        if (json && json.__action) {
+        if (json?.__action) {
           this.handleResponseAction(json.__action);
         }
         return json;
@@ -548,9 +539,7 @@ export class LincdServerProxy {
           // message never reached anyone.
           const text = await res.text();
           try {
-            // Pair with JSONWriter on the server: revive Date (`__dt`), Shape
-            // refs, and collections. Plain JSON.parse left `{__dt}` as objects
-            // and broke any UI that expected a Date.
+            // The server writes responses with JSONWriter.
             return JSONParser.parse(text);
           } catch (err) {
             console.warn('Could not parse JSON from response: ', err);

@@ -5,10 +5,7 @@ import { setRequestData } from './RequestData.js';
  * Parse server-rendered request payload from the page and prime the
  * frontend's RequestData store. Returns a Promise so call sites can chain
  * subsequent async setup (route preloading, hydration) reliably.
- *
- * The server writes this payload with JSONWriter; parse with JSONParser so
- * markers such as `{__dt}` revive to Date (and Shape refs stay consistent
- * with Server.call responses).
+ * The server writes this payload with JSONWriter.
  */
 export async function initFrontend(): Promise<void> {
   //parse incoming data from the server-rendered page
