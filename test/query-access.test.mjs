@@ -5,6 +5,7 @@ import {
   addNodeShapeToShapeClass,
   getNodeShape,
   registerNodeShape,
+  withShapeCatalog,
 } from '@_linked/core/utils/ShapeClass';
 import { Shape } from '@_linked/core/shapes/Shape';
 import { ShapeCatalog } from '@_linked/core/utils/ShapeCatalog';
@@ -654,5 +655,29 @@ describe('graph queries', () => {
     assert.equal(getStoreAccess(store).graph, 'none');
     assert.throws(() => withAccess(store, { graph: 'session' }), TypeError);
     assert.throws(() => withAccess(store, { graph: true }), TypeError);
+  });
+});
+
+describe('collectQueryTargets reads the shapes of the active catalog', () => {
+  const Order = NS + 'Order';
+  const order = (valueShape) => ({
+    id: Order,
+    targetClass: { id: Cls('Order') },
+    propertyShapes: [{ id: Order + '/to', label: 'to', path: { id: 'http://ex/to' }, ...(valueShape ? { valueShape: { id: valueShape } } : {}) }],
+  });
+  const holder = (id) => ({ id, targetClass: { id: Cls(id.split('/').pop()) }, propertyShapes: [] });
+  const select = { kind: 'select', shape: Order, projection: [{ property: Order + '/to' }] };
+  const targetsIn = (catalog) => [...withShapeCatalog(catalog, () => collectQueryTargets(select)).shapes].sort();
+
+  it('whichever catalog was read before', () => {
+    const plain = ShapeCatalog.from([order()]);
+    const toAddress = ShapeCatalog.from([order(NS + 'Address'), holder(NS + 'Address')]);
+    const toCompany = ShapeCatalog.from([order(NS + 'Company'), holder(NS + 'Company')]);
+    for (let round = 0; round < 2; round++) {
+      assert.deepEqual([...collectQueryTargets(select).shapes], [Order]);
+      assert.deepEqual(targetsIn(plain), [Order]);
+      assert.deepEqual(targetsIn(toAddress), [NS + 'Address', Order]);
+      assert.deepEqual(targetsIn(toCompany), [NS + 'Company', Order]);
+    }
   });
 });

@@ -59,6 +59,7 @@
  */
 import {
   catalogOf,
+  getActiveShapeCatalog,
   getAllNodeShapes,
   getShapeClass,
   getShapesForTargetClass,
@@ -205,26 +206,31 @@ export function getStoreAccess(store: unknown): StoreAccess | undefined {
   return registry().get(store as object);
 }
 
-// property-shape IRI -> {owner node shape, value node shape}
-let propertyIndex: Map<string, { owner: string; value?: string }> | undefined;
-let propertyIndexVersion = -1;
+/** Property-shape IRI -> {owner node shape, value node shape}. */
+type PropertyIndex = Map<string, { owner: string; value?: string }>;
 
-function getPropertyIndex() {
+/** The index of each shape catalog, and of the global registry: each knows shapes the others do not. */
+const catalogIndexes = new WeakMap<object, { version: number; index: PropertyIndex }>();
+const GLOBAL_REGISTRY = {};
+
+/** The index of the shapes in reach now: the active catalog's, else the global registry's. */
+function getPropertyIndex(): PropertyIndex {
+  const key = getActiveShapeCatalog() ?? GLOBAL_REGISTRY;
   const version = getRegistryVersion();
-  if (!propertyIndex || version !== propertyIndexVersion) {
-    propertyIndex = new Map();
-    for (const [nodeShapeId, nodeShape] of getAllNodeShapes()) {
-      for (const ps of nodeShape?.propertyShapes ?? []) {
-        if (!ps?.id) continue;
-        propertyIndex.set(ps.id, {
-          owner: ps.parentNodeShape?.id ?? nodeShapeId,
-          value: ps.valueShape?.id,
-        });
-      }
+  const held = catalogIndexes.get(key);
+  if (held?.version === version) return held.index;
+  const index: PropertyIndex = new Map();
+  for (const [nodeShapeId, nodeShape] of getAllNodeShapes()) {
+    for (const ps of nodeShape?.propertyShapes ?? []) {
+      if (!ps?.id) continue;
+      index.set(ps.id, {
+        owner: ps.parentNodeShape?.id ?? nodeShapeId,
+        value: ps.valueShape?.id,
+      });
     }
-    propertyIndexVersion = version;
   }
-  return propertyIndex;
+  catalogIndexes.set(key, { version, index });
+  return index;
 }
 
 export interface QueryTargets {
