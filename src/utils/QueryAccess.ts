@@ -239,6 +239,11 @@ export interface QueryTargets {
   /** Node shapes the query writes: the mutation's shape, nested node data, and the owners of written fields. */
   writtenShapes: Set<string>;
   propertyShapes: Set<string>;
+  /**
+   * The properties no shape in reach has, so nothing says which shapes they touch. Such an id runs
+   * as a plain predicate: a caller that decides who may run the query refuses it.
+   */
+  unknownProperties: Set<string>;
 }
 
 /**
@@ -248,11 +253,15 @@ export interface QueryTargets {
  * `property` id a property shape, which is mapped to the shape that owns it and,
  * when it has one, the shape of its values. A cast (`p.friends.as(X).field`)
  * shows up as a property owned by `X`, so it is caught too.
+ *
+ * Reads the shapes of the active shape catalog: call it in the catalog of the query
+ * (`withShapeCatalog(catalogOf(ir), …)`), or shapes only that catalog has are missed.
  */
 export function collectQueryTargets(ir: unknown): QueryTargets {
   const shapes = new Set<string>();
   const writtenShapes = new Set<string>();
   const propertyShapes = new Set<string>();
+  const unknownProperties = new Set<string>();
   const index = getPropertyIndex();
   const seen = new Set<object>();
   const isMutation =
@@ -275,6 +284,8 @@ export function collectQueryTargets(ir: unknown): QueryTargets {
       shapes.add(entry.owner);
       if (written) writtenShapes.add(entry.owner);
       if (entry.value) shapes.add(entry.value);
+    } else {
+      unknownProperties.add(id);
     }
   };
 
@@ -310,7 +321,7 @@ export function collectQueryTargets(ir: unknown): QueryTargets {
     }
   };
   walk(ir);
-  return { shapes, writtenShapes, propertyShapes };
+  return { shapes, writtenShapes, propertyShapes, unknownProperties };
 }
 
 /**
@@ -426,7 +437,7 @@ function superShapeIds(shapeId: string): string[] {
  * every other touched shape that is not a super shape of another one in the
  * query (those only own inherited properties).
  */
-export function deciderShapes(ir: any, targets: QueryTargets): Set<string> {
+export function deciderShapes(ir: any, targets: Pick<QueryTargets, 'shapes' | 'writtenShapes'>): Set<string> {
   const ancestors = new Set<string>();
   for (const shape of targets.shapes) {
     for (const id of superShapeIds(shape)) ancestors.add(id);
@@ -504,10 +515,12 @@ function refuse(status: number, message: string, log?: string): never {
  * 3. a query that could not be analysed → 400;
  *    a graph query: the `graph` rule of the store it routes to (a store without
  *    one → 403), and nothing below applies;
- * 4. the rule of every store the query maps to (see the module comment);
- * 5. a bulk mutation whose root and sub-shapes route to more than one store
+ * 4. a property no shape in the query's catalog has → 403 (401 without a
+ *    session): nothing says which shapes, and so which stores, it touches;
+ * 5. the rule of every store the query maps to (see the module comment);
+ * 6. a bulk mutation whose root and sub-shapes route to more than one store
  *    → 409 (`bulk-mutation-spans-stores: …`);
- * 6. a mutation that chooses the ids of new nodes → 403.
+ * 7. a mutation that chooses the ids of new nodes → 403.
  */
 export async function checkQueryAccess(o: CheckQueryAccessOptions): Promise<void> {
   const ctx = getCallContext();
@@ -554,13 +567,13 @@ export async function checkQueryAccess(o: CheckQueryAccessOptions): Promise<void
     return;
   }
 
-  const targets = collectQueryTargets(o.ir);
   const ir = o.ir as any;
   const bulkRoot = BULK_MUTATIONS.has(ir?.kind) && typeof ir?.shape === 'string' ? (ir.shape as string) : undefined;
-  // Shapes, sub-shapes and stores are resolved in the catalog the query was
+  // Touched shapes, sub-shapes and stores are resolved in the catalog the query was
   // lowered in, as LinkedStorage resolves the store that runs it: a shape that
   // exists only as data in that catalog is unknown to the global registry.
-  const { stores, subShapes, bulkStores } = withShapeCatalog(catalogOf(ir), () => {
+  const { targets, stores, subShapes, bulkStores } = withShapeCatalog(catalogOf(ir), () => {
+    const targets = collectQueryTargets(ir);
     const deciders = deciderShapes(ir, targets);
     // added after the ancestor filter, which would otherwise drop the root as
     // the super shape of its own sub-shapes
@@ -579,8 +592,16 @@ export async function checkQueryAccess(o: CheckQueryAccessOptions): Promise<void
       if (group) group.push(shape);
       else bulkStores.set(store, [shape]);
     }
-    return { stores, subShapes, bulkStores };
+    return { targets, stores, subShapes, bulkStores };
   });
+  if (targets.unknownProperties.size) {
+    if (!hasSession) refuse(401, 'Authentication required');
+    refuse(
+      403,
+      'Query not permitted',
+      `[linked] refused ${endpoint}: no shape has the property ${[...targets.unknownProperties].sort().join(', ')}, so its access cannot be checked`
+    );
+  }
   if (stores.size === 0) stores.set(LinkedStorage.getDefaultDataset(), '(default)');
   const ruleShapes: ReadonlySet<string> = subShapes.size ? new Set([...targets.shapes, ...subShapes]) : targets.shapes;
 
