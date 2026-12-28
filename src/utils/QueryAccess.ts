@@ -27,7 +27,8 @@
  * - A store without a rule, or without a rule for the operation, is
  *   `'session'`.
  * - Reads (`select`, `ask`) use `read`; mutations (`create`, `update`,
- *   `delete`) use `write`.
+ *   `delete`) use `write`. What a mutation reads (its condition, and the paths in
+ *   its computed values) must also satisfy `read`, as a select of the same would.
  * - A query is mapped to stores through the same shape→store routing
  *   `LinkedStorage` uses to run it: its root shape, every shape it writes, every
  *   shape whose nodes it reads or links to, and the owner of every property it
@@ -59,8 +60,8 @@
  */
 import {
   catalogOf,
+  getActiveShapeCatalog,
   getAllNodeShapes,
-  getShapeClass,
   getShapesForTargetClass,
   getSuperShapes,
   getRegistryVersion,
@@ -68,8 +69,10 @@ import {
   withShapeCatalog,
 } from '@_linked/core/utils/ShapeClass';
 import { subClassesOf } from '@_linked/core/ontology/classHierarchy';
+import { knownNodeStepOf, matchedShapeOf, NODE_TYPE_PROPERTY_ID } from '@_linked/core/shapes/nodeShapeData';
 import { Shape } from '@_linked/core/shapes/Shape';
 import { LinkedStorage } from '@_linked/core/utils/LinkedStorage';
+import type { IRExpression, IRGraphPattern, IRQuery } from '@_linked/core/queries/IntermediateRepresentation';
 import { getCallContext } from './CallContext.js';
 import { ServerCallError } from './ServerCallError.js';
 
@@ -79,9 +82,12 @@ export type QueryOperation = 'select' | 'ask' | 'create' | 'update' | 'delete' |
 export type GraphQueryKind = 'graph_create' | 'graph_replace' | 'graph_patch' | 'graph_drop';
 
 export interface QueryAccessContext {
-  /** Graph queries are decided by a store's `graph` rule, never by `read` or `write`. */
+  /**
+   * `select` also for what a mutation reads: its `ir` is then that of the mutation. Graph queries are
+   * decided by a store's `graph` rule, never by `read` or `write`.
+   */
   operation: Exclude<QueryOperation, 'graph'>;
-  /** The query as the client sent it (DSL-JSON or a rehydrated builder). */
+  /** The query as the client sent it (DSL-JSON or a rehydrated builder), with the contexts the server knows filled in. */
   query: unknown;
   /** The lowered IR of the query. */
   ir: unknown;
@@ -133,7 +139,7 @@ export type GraphAccessFunction = (ctx: GraphAccessContext) => boolean | Promise
 export type GraphAccessRule = 'none' | GraphAccessFunction;
 
 export interface StoreAccess {
-  /** `select` and `ask`. Default `'session'`. */
+  /** `select` and `ask`, and what a mutation reads. Default `'session'`. */
   read?: AccessRule;
   /** `create`, `update` and `delete`. Default `'session'`. */
   write?: AccessRule;
@@ -206,9 +212,12 @@ export function getStoreAccess(store: unknown): StoreAccess | undefined {
   return registry().get(store as object);
 }
 
-// property-shape IRI -> {owner node shape, the shapes of its values}
-let propertyIndex: Map<string, { owner: string; values: string[] }> | undefined;
-let propertyIndexVersion = -1;
+/** Property-shape IRI -> {owner node shape, the shapes of its values}. */
+type PropertyIndex = Map<string, { owner: string; values: string[] }>;
+
+/** The index of each shape catalog, and of the global registry: each knows shapes the others do not. */
+const catalogIndexes = new WeakMap<object, { version: number; index: PropertyIndex }>();
+const GLOBAL_REGISTRY = {};
 
 /**
  * The shapes the values of a property are known as: its `shape`, and the shapes of its `class` when
@@ -226,22 +235,24 @@ function valueShapesOf(ps: any): string[] {
   return [...values];
 }
 
-function getPropertyIndex() {
+/** The index of the shapes in reach now: the active catalog's, else the global registry's. */
+function getPropertyIndex(): PropertyIndex {
+  const key = getActiveShapeCatalog() ?? GLOBAL_REGISTRY;
   const version = getRegistryVersion();
-  if (!propertyIndex || version !== propertyIndexVersion) {
-    propertyIndex = new Map();
-    for (const [nodeShapeId, nodeShape] of getAllNodeShapes()) {
-      for (const ps of nodeShape?.propertyShapes ?? []) {
-        if (!ps?.id) continue;
-        propertyIndex.set(ps.id, {
-          owner: ps.parentNodeShape?.id ?? nodeShapeId,
-          values: valueShapesOf(ps),
-        });
-      }
+  const held = catalogIndexes.get(key);
+  if (held?.version === version) return held.index;
+  const index: PropertyIndex = new Map();
+  for (const [nodeShapeId, nodeShape] of getAllNodeShapes()) {
+    for (const ps of nodeShape?.propertyShapes ?? []) {
+      if (!ps?.id) continue;
+      index.set(ps.id, {
+        owner: ps.parentNodeShape?.id ?? nodeShapeId,
+        values: valueShapesOf(ps),
+      });
     }
-    propertyIndexVersion = version;
   }
-  return propertyIndex;
+  catalogIndexes.set(key, { version, index });
+  return index;
 }
 
 export interface QueryTargets {
@@ -249,32 +260,89 @@ export interface QueryTargets {
   shapes: Set<string>;
   /** Node shapes the query writes: the mutation's shape, nested node data, and the owners of written fields. */
   writtenShapes: Set<string>;
-  propertyShapes: Set<string>;
-  /** Node shapes whose nodes the query scans or links to; not the mere owner of a property. */
-  reachedShapes?: Set<string>;
+  /** Node shapes whose nodes the query scans, matches or links to; not the mere owner of a property. */
+  reachedShapes: Set<string>;
   /**
    * Each property read, by its owner and what the node it is read from is known as: one list of
-   * shapes per way the query gets to that node, an empty one when nothing says. A cast leaves no other trace.
+   * shapes per way the query gets to that node, an empty one when nothing says. A cast leaves no
+   * other trace.
    */
-  propertyReads?: { owner: string; nodeShapes: string[][] }[];
+  propertyReads: { owner: string; nodeShapes: string[][] }[];
+  propertyShapes: Set<string>;
+  /**
+   * The properties no shape in reach has, so nothing says which shapes they touch. Such an id runs
+   * as a plain predicate: a caller that decides who may run the query refuses it.
+   */
+  unknownProperties: Set<string>;
+  /**
+   * The kinds in the IR this module does not know: a newer core's. Refused too, as what they read
+   * is unknown.
+   */
+  unknownKinds: Set<string>;
 }
+
+/**
+ * Every kind of node the IR of a select, ask, count or mutation has. The walk reads all of them the
+ * same way (every `shape` and `property`, at any depth), and the tests of the access rules run
+ * a query with a protected shape through each. Typed against core, so a kind it adds fails the build
+ * here until someone has looked at what it reads.
+ */
+const KNOWN_KINDS: Record<IRQuery['kind'] | IRGraphPattern['kind'] | IRExpression['kind'], true> = {
+  select: true,
+  ask: true,
+  count: true,
+  create: true,
+  update: true,
+  upsert: true,
+  update_where: true,
+  delete: true,
+  delete_all: true,
+  delete_where: true,
+  delete_shapeless: true,
+  shape_scan: true,
+  traverse: true,
+  join: true,
+  optional: true,
+  union: true,
+  exists: true,
+  minus: true,
+  literal_expr: true,
+  reference_expr: true,
+  alias_expr: true,
+  property_expr: true,
+  binary_expr: true,
+  logical_expr: true,
+  not_expr: true,
+  function_expr: true,
+  aggregate_expr: true,
+  entity_aggregate_expr: true,
+  exists_expr: true,
+  in_expr: true,
+};
 
 /**
  * Collect the shapes and property shapes an IR touches.
  *
  * Walks the whole IR: every `shape` id is a scanned or written shape, every
  * `property` id a property shape, which is mapped to the shape that owns it and,
- * when it has them, the shapes of its values. A cast (`p.friends.as(X).field`)
- * shows up as a property owned by `X`, so it is caught too.
+ * when it has one, the shape of its values. A cast (`p.friends.as(X).field`)
+ * shows up as a property owned by `X`, so it is caught too. The nodes of `X.match(…)`, and a
+ * node a path starts at (a query context, or an IRI), hang on a property core makes up, which names
+ * the shape they are read as.
+ *
+ * Reads the shapes of the active shape catalog: call it in the catalog of the query
+ * (`withShapeCatalog(catalogOf(ir), …)`), or shapes only that catalog has are missed.
  */
 export function collectQueryTargets(ir: unknown): QueryTargets {
   const shapes = new Set<string>();
   const writtenShapes = new Set<string>();
-  const propertyShapes = new Set<string>();
   const reachedShapes = new Set<string>();
   /** Alias -> what each pattern that binds it says its nodes are. */
   const bindings = new Map<string, string[][]>();
   const reads: { owner: string; alias?: string }[] = [];
+  const propertyShapes = new Set<string>();
+  const unknownProperties = new Set<string>();
+  const unknownKinds = new Set<string>();
   const index = getPropertyIndex();
   const seen = new Set<object>();
   const isMutation =
@@ -283,32 +351,36 @@ export function collectQueryTargets(ir: unknown): QueryTargets {
     typeof (ir as any).kind === 'string' &&
     !['select', 'ask', 'count'].includes((ir as any).kind);
 
+  /** A shape whose nodes the query reads or links to. */
+  const reach = (id: string) => {
+    shapes.add(id);
+    reachedShapes.add(id);
+  };
   const bind = (alias: string, nodeShapes: string[]) => {
     const held = bindings.get(alias);
     if (held) held.push(nodeShapes);
     else bindings.set(alias, [nodeShapes]);
   };
-
   /** Returns the shapes of the property's values. `alias`: the node it is read from. */
   const addProperty = (id: string, written: boolean, alias?: string): string[] => {
     propertyShapes.add(id);
-    let entry = index.get(id);
-    if (!entry) {
-      // Property shapes are named `<node shape>/<label>`. Only trust that when
-      // the prefix is itself a registered node shape.
-      const cut = id.lastIndexOf('/');
-      const owner = cut > 0 ? id.substring(0, cut) : undefined;
-      if (owner && getAllNodeShapes().has(owner)) entry = { owner, values: [] };
+    // a step that follows no link: to the nodes of a shape, or to one node read as that shape
+    const start = matchedShapeOf(id) ?? knownNodeStepOf(id)?.shape;
+    if (start !== undefined) {
+      reach(start);
+      return [start];
     }
-    if (!entry) return [];
-    shapes.add(entry.owner);
-    if (written) writtenShapes.add(entry.owner);
-    else reads.push({ owner: entry.owner, alias });
-    for (const value of entry.values) {
-      shapes.add(value);
-      reachedShapes.add(value);
+    const entry = index.get(id);
+    if (entry) {
+      shapes.add(entry.owner);
+      if (written) writtenShapes.add(entry.owner);
+      else reads.push({ owner: entry.owner, alias });
+      for (const value of entry.values) reach(value);
+      return entry.values;
+    } else if (id !== NODE_TYPE_PROPERTY_ID) {
+      unknownProperties.add(id);
     }
-    return entry.values;
+    return [];
   };
 
   const root = (ir as any)?.root;
@@ -321,11 +393,13 @@ export function collectQueryTargets(ir: unknown): QueryTargets {
       return;
     }
     const obj = node as Record<string, unknown>;
+    if (typeof obj.kind === 'string' && !Object.prototype.hasOwnProperty.call(KNOWN_KINDS, obj.kind)) {
+      unknownKinds.add(obj.kind);
+    }
     // node data of a mutation: {shape, fields: [{property, value}]}
     const isNodeData = isMutation && Array.isArray(obj.fields) && typeof obj.shape === 'string';
     if (typeof obj.shape === 'string') {
-      shapes.add(obj.shape);
-      reachedShapes.add(obj.shape);
+      reach(obj.shape);
       if (isNodeData || (obj === ir && isMutation)) writtenShapes.add(obj.shape);
     }
     // A scan elsewhere than the root (a `minus`) says what a node is not: it binds nothing.
@@ -350,11 +424,14 @@ export function collectQueryTargets(ir: unknown): QueryTargets {
     }
   };
   walk(ir);
-  // An alias no pattern binds is the subject of a mutation. A read from no alias (off a query
-  // context) is from a node nothing is known about.
+  // An alias no pattern binds is the subject of a mutation. Of a read from no alias nothing says
+  // what the node is.
   const subject = [[root?.shape ?? (ir as any)?.shape].filter((id) => typeof id === 'string')];
-  const propertyReads = reads.map(({ owner, alias }) => ({ owner, nodeShapes: alias === undefined ? [[]] : (bindings.get(alias) ?? subject) }));
-  return { shapes, writtenShapes, propertyShapes, reachedShapes, propertyReads };
+  const propertyReads = reads.map(({ owner, alias }) => ({
+    owner,
+    nodeShapes: alias === undefined ? [[]] : (bindings.get(alias) ?? subject),
+  }));
+  return { shapes, writtenShapes, reachedShapes, propertyReads, propertyShapes, unknownProperties, unknownKinds };
 }
 
 /**
@@ -428,15 +505,12 @@ const MUTATIONS: ReadonlySet<QueryOperation> = new Set(['create', 'update', 'del
 /** IR kinds that change every instance of a class (and so of its subclasses), not named nodes. */
 const BULK_MUTATIONS: ReadonlySet<string> = new Set(['delete_all', 'delete_where', 'update_where']);
 
-/** The store `LinkedStorage` routes a node shape to (its default when unpinned). */
+/**
+ * The store that runs a query of a node shape, in the active shape catalog. Core is asked rather than
+ * followed: a rule of another store than that one protects nothing.
+ */
 function storeForShape(shapeId: string): unknown {
-  let shapeClass: Function | undefined;
-  try {
-    shapeClass = getShapeClass(shapeId as any) as any;
-  } catch {
-    shapeClass = undefined;
-  }
-  return LinkedStorage.getDatasetForShapeClass(shapeClass);
+  return LinkedStorage.getDatasetForShape(shapeId);
 }
 
 /**
@@ -447,14 +521,7 @@ function storeForShape(shapeId: string): unknown {
  * graph query in the same scope (outside any catalog, as it checks every query).
  */
 export function storeForGraphQuery(recordClass: string): unknown {
-  let shapeClass: Function | undefined;
-  try {
-    const recordShape = getShapesForTargetClass(recordClass)[0];
-    shapeClass = recordShape ? (getShapeClass(recordShape.id as any) as any) : undefined;
-  } catch {
-    shapeClass = undefined;
-  }
-  return shapeClass ? LinkedStorage.getDatasetForShapeClass(shapeClass) : LinkedStorage.getDefaultDataset();
+  return LinkedStorage.getDatasetForRecordClass(recordClass);
 }
 
 function superShapeIds(shapeId: string): string[] {
@@ -471,7 +538,7 @@ function superShapeIds(shapeId: string): string[] {
  * shape or one below it (else the owner only lends an inherited property, and the node's own shape
  * decides).
  */
-export function deciderShapes(ir: any, targets: QueryTargets): Set<string> {
+export function deciderShapes(ir: any, targets: Pick<QueryTargets, 'shapes' | 'writtenShapes' | 'reachedShapes' | 'propertyReads'>): Set<string> {
   const ancestors = new Set<string>();
   for (const shape of targets.shapes) {
     for (const id of superShapeIds(shape)) ancestors.add(id);
@@ -480,8 +547,8 @@ export function deciderShapes(ir: any, targets: QueryTargets): Set<string> {
   const root = ir?.root?.shape ?? ir?.shape;
   if (typeof root === 'string') deciders.add(root);
   for (const shape of targets.writtenShapes) deciders.add(shape);
-  for (const shape of targets.reachedShapes ?? []) deciders.add(shape);
-  for (const { owner, nodeShapes } of targets.propertyReads ?? []) {
+  for (const shape of targets.reachedShapes) deciders.add(shape);
+  for (const { owner, nodeShapes } of targets.propertyReads) {
     if (owner === Shape.shape?.id) continue;
     const inherited = nodeShapes.every((known) =>
       known.some((shape) => shape === owner || superShapeIds(shape).includes(owner))
@@ -513,6 +580,23 @@ export function bulkSubShapes(rootShape: string): Set<string> {
   return shapes;
 }
 
+/**
+ * What a mutation reads, its condition and the expressions among its values, as a select of its
+ * shape that reads the same; undefined for one that only writes.
+ */
+function readsOfMutation(ir: any): object | undefined {
+  const values: object[] = [];
+  const find = (value: unknown): void => {
+    if (!value || typeof value !== 'object') return;
+    if (typeof (value as { kind?: unknown }).kind === 'string') values.push(value);
+    else Object.values(value).forEach(find);
+  };
+  find(ir.data);
+  const patterns = [...(ir.wherePatterns ?? []), ...(ir.traversalPatterns ?? [])];
+  if (!ir.where && !values.length && !patterns.length) return undefined;
+  return { kind: 'select', root: { kind: 'shape_scan', shape: ir.shape }, patterns, where: ir.where, projection: values };
+}
+
 export interface CheckQueryAccessOptions {
   operation: QueryOperation;
   query: unknown;
@@ -540,7 +624,7 @@ export interface CheckQueryAccessOptions {
 
 /** The members of a lowered query that hold one of a few words or a whole number, at any depth. */
 const FIXED_VALUES: Record<string, (value: unknown) => boolean> = {
-  direction: (value) => typeof value === 'string' && /^(asc|desc)$/i.test(value),
+  direction: (value) => value === 'ASC' || value === 'DESC',
   operator: (value) => typeof value === 'string' && OPERATORS.has(value),
   limit: isWholeNumber,
   offset: isWholeNumber,
@@ -550,8 +634,6 @@ const FIXED_VALUES: Record<string, (value: unknown) => boolean> = {
 const OPERATORS = new Set(['=', '!=', '<', '<=', '>', '>=', '+', '-', '*', '/', 'and', 'or']);
 
 function isWholeNumber(value: unknown): boolean {
-  // digits as text come from a page that passes on its URL
-  if (typeof value === 'string') return /^\d{1,15}$/.test(value);
   return Number.isSafeInteger(value) && (value as number) >= 0;
 }
 
@@ -594,10 +676,14 @@ function refuse(status: number, message: string, log?: string): never {
  * 3. a query that could not be analysed → 400;
  *    a graph query: the `graph` rule of the store it routes to (a store without
  *    one → 403), and nothing below applies;
- * 4. the rule of every store the query maps to (see the module comment);
- * 5. a bulk mutation whose root and sub-shapes route to more than one store
+ * 4. a property no shape in the query's catalog has, or a kind of pattern or
+ *    expression this version does not know → 403 (401 without a session):
+ *    nothing says which shapes, and so which stores, it touches;
+ * 5. the rule of every store the query maps to (see the module comment); for a
+ *    mutation also the `read` rule of every store it reads from;
+ * 6. a bulk mutation whose root and sub-shapes route to more than one store
  *    → 409 (`bulk-mutation-spans-stores: …`);
- * 6. a mutation that chooses the ids of new nodes → 403.
+ * 7. a mutation that chooses the ids of new nodes → 403.
  */
 export async function checkQueryAccess(o: CheckQueryAccessOptions): Promise<void> {
   const malformed = o.raw ? undefined : malformedMember(o.ir);
@@ -648,13 +734,13 @@ export async function checkQueryAccess(o: CheckQueryAccessOptions): Promise<void
     return;
   }
 
-  const targets = collectQueryTargets(o.ir);
   const ir = o.ir as any;
   const bulkRoot = BULK_MUTATIONS.has(ir?.kind) && typeof ir?.shape === 'string' ? (ir.shape as string) : undefined;
-  // Shapes, sub-shapes and stores are resolved in the catalog the query was
+  // Touched shapes, sub-shapes and stores are resolved in the catalog the query was
   // lowered in, as LinkedStorage resolves the store that runs it: a shape that
   // exists only as data in that catalog is unknown to the global registry.
-  const { stores, subShapes, bulkStores } = withShapeCatalog(catalogOf(ir), () => {
+  const { targets, stores, subShapes, bulkStores, reads } = withShapeCatalog(catalogOf(ir), () => {
+    const targets = collectQueryTargets(ir);
     const deciders = deciderShapes(ir, targets);
     // added after the ancestor filter, which would otherwise drop the root as
     // the super shape of its own sub-shapes
@@ -673,21 +759,55 @@ export async function checkQueryAccess(o: CheckQueryAccessOptions): Promise<void
       if (group) group.push(shape);
       else bulkStores.set(store, [shape]);
     }
-    return { stores, subShapes, bulkStores };
+    const read = isMutation ? readsOfMutation(ir) : undefined;
+    const readTargets = read && collectQueryTargets(read);
+    const reads = readTargets && {
+      targets: readTargets,
+      stores: new Map([...deciderShapes(read, readTargets)].map((shape) => [storeForShape(shape), shape])),
+    };
+    return { targets, stores, subShapes, bulkStores, reads };
   });
+  if (targets.unknownKinds.size) {
+    if (!hasSession) refuse(401, 'Authentication required');
+    refuse(
+      403,
+      'Query not permitted',
+      `[linked] refused ${endpoint}: nothing says which shapes ${[...targets.unknownKinds].sort().join(', ')} reads, so its access cannot be checked`
+    );
+  }
+  if (targets.unknownProperties.size) {
+    if (!hasSession) refuse(401, 'Authentication required');
+    refuse(
+      403,
+      'Query not permitted',
+      `[linked] refused ${endpoint}: no shape has the property ${[...targets.unknownProperties].sort().join(', ')}, so its access cannot be checked`
+    );
+  }
   if (stores.size === 0) stores.set(LinkedStorage.getDefaultDataset(), '(default)');
   const ruleShapes: ReadonlySet<string> = subShapes.size ? new Set([...targets.shapes, ...subShapes]) : targets.shapes;
 
-  for (const [store, shape] of stores) {
+  const asked = [...stores].map(([store, shape]) => ({
+    store,
+    shape,
+    writes: isMutation,
+    operation: o.operation as QueryAccessContext['operation'],
+    shapes: ruleShapes,
+    propertyShapes: targets.propertyShapes,
+  }));
+  for (const [store, shape] of reads?.stores ?? []) {
+    const { shapes, propertyShapes } = reads!.targets;
+    asked.push({ store, shape, writes: false, operation: 'select', shapes, propertyShapes });
+  }
+  for (const { store, shape, writes, operation, shapes, propertyShapes } of asked) {
     const access = getStoreAccess(store);
-    const declared = isMutation ? access?.write : access?.read;
+    const declared = writes ? access?.write : access?.read;
     const rule: AccessRule = declared ?? 'session';
     if (rule === 'none') {
       refuse(403, 'Query not permitted', `[linked] refused ${endpoint}: the store of ${shape} does not allow it`);
     }
     if (rule === 'session') {
       if (hasSession) continue;
-      if (!isMutation && declared === undefined && o.mode !== 'enforce') {
+      if (!writes && declared === undefined && o.mode !== 'enforce') {
         warnOnce(
           'anon:' + endpoint,
           `[linked] anonymous ${endpoint} on the generic query plane. ` +
@@ -700,11 +820,11 @@ export async function checkQueryAccess(o: CheckQueryAccessOptions): Promise<void
     let allowed: boolean;
     try {
       allowed = await (rule as AccessFunction)({
-        operation: o.operation,
+        operation,
         query: o.query,
         ir: o.ir,
-        shapes: ruleShapes,
-        propertyShapes: targets.propertyShapes,
+        shapes,
+        propertyShapes,
         store,
         request,
         linkedAuth,

@@ -2,6 +2,7 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { LincdServerProxy } from '../lib/esm/utils/LincdServerProxy.js';
+import { isOutcomeUnknown } from '@_linked/core/utils/outcomeUnknown';
 import { ServerCallError } from '../lib/esm/utils/ServerCallError.js';
 
 const originalFetch = globalThis.fetch;
@@ -143,5 +144,51 @@ describe('Server.call on the local server path', () => {
       p.call('pkg', { method: 'm', forceFetch: true, rejectOnError: true }),
       { status: 501 }
     );
+  });
+});
+
+describe('whether a failed call may have been carried out', () => {
+  const failed = async (status, body, options = {}) => {
+    respondWith(status, body);
+    try {
+      return { value: await proxy().call('pkg', { method: 'm', rejectOnError: true, retry: false, ...options }) };
+    } catch (err) {
+      return err;
+    }
+  };
+
+  it('a 200 without a readable body is an error with rejectOnError', async () => {
+    for (const [body, words] of [['', 'it is empty'], ['<html>', 'it is not JSON']]) {
+      const err = await failed(200, body);
+      assert.ok(ServerCallError.is(err));
+      assert.equal(err.status, 200);
+      assert.match(err.message, new RegExp(words));
+      assert.equal(isOutcomeUnknown(err), true);
+      assert.deepEqual(await failed(200, body, { rejectOnError: false }), { value: undefined });
+    }
+    assert.deepEqual(await failed(204, undefined), { value: undefined });
+  });
+
+  it("keeps the server's code and own words, so a refusal is told from a gateway's answer", async () => {
+    const refused = await failed(500, JSON.stringify({ error: 'no', code: 'some-code' }));
+    assert.equal(refused.code, 'some-code');
+    assert.equal(refused.detail, 'no');
+    assert.equal(isOutcomeUnknown(refused), false);
+    assert.equal(isOutcomeUnknown(await failed(500, '<html>')), true);
+  });
+
+  it('retry: false sends a request once', async () => {
+    const once = respondWith(503, '');
+    await assert.rejects(proxy().call('pkg', { method: 'm', rejectOnError: true, retry: false }));
+    assert.equal(once.length, 1);
+    const again = respondWith(503, '');
+    await assert.rejects(proxy().call('pkg', { method: 'm', rejectOnError: true }));
+    assert.equal(again.length, 3);
+  });
+
+  it('a method that throws on this server is a refusal with its own words', async () => {
+    const local = proxy();
+    local.localServer = { callBackendMethod: async () => { throw new Error('boom'); } };
+    await assert.rejects(local.call('pkg', { method: 'm', rejectOnError: true }), (err) => err.detail === 'boom' && !isOutcomeUnknown(err));
   });
 });

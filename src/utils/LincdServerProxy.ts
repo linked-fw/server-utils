@@ -34,6 +34,12 @@ export interface CallConfig {
    * logs a warning and resolves `undefined`.
    */
   rejectOnError?: boolean;
+  /**
+   * If false, the request is sent once. By default a call over HTTP is sent up to 3 times when the
+   * connection fails or the answer is 502, 503 or 504. The first one may have been carried out all
+   * the same, so turn it off for a call that must not run twice.
+   */
+  retry?: boolean;
 }
 
 export type ActionHandler = (event: { preventDefault: () => void }) => void;
@@ -302,7 +308,7 @@ export class LincdServerProxy {
       .then(async (res) => {
         if (res.ok) {
           // The server writes responses with JSONWriter.
-          return JSONParser.parse<any>(await res.text());
+          return JSONParser.parse<any>(await res.text(), { typedLiterals: true });
         } else {
           if ((res.status === 401 || res.status === 403) && !wasNotSent(res)) {
             this.handleResponseAction(LincdServerProxy.UNAUTHENTICATED_ACTION);
@@ -333,7 +339,7 @@ export class LincdServerProxy {
     methodOrConfig: string | CallConfig,
     args: any[]
   ): Promise<any> {
-    let [method, headers, setLoaded, overwriteData, rejectOnError] =
+    let [method, headers, setLoaded, overwriteData, rejectOnError, retry] =
       this.parseMethod(methodOrConfig);
     //if this IS the backend
     if (
@@ -354,14 +360,15 @@ export class LincdServerProxy {
         headers,
         setLoaded,
         overwriteData,
-        rejectOnError
+        rejectOnError,
+        retry
       );
     }
   }
 
   private parseMethod(
     method: string | CallConfig
-  ): [string, any?, boolean?, boolean?, boolean?] {
+  ): [string, any?, boolean?, boolean?, boolean?, boolean?] {
     if (typeof method === 'string') {
       return [method];
     } else {
@@ -371,6 +378,7 @@ export class LincdServerProxy {
         method.setLoaded,
         method.overwriteData,
         method.rejectOnError === true,
+        method.retry !== false,
       ];
     }
   }
@@ -401,7 +409,7 @@ export class LincdServerProxy {
         throw new ServerCallError(
           500,
           (err as any)?.message || String(err),
-          { cause: err }
+          { cause: err, detail: (err as any)?.message || String(err) }
         );
       }
       throw err;
@@ -413,7 +421,7 @@ export class LincdServerProxy {
     methodOrConfig: string | CallConfig,
     args: any[]
   ): Promise<any> {
-    let [method, headers, setLoaded, overwriteData, rejectOnError] =
+    let [method, headers, setLoaded, overwriteData, rejectOnError, retry] =
       this.parseMethod(methodOrConfig);
 
     let { shapeClass, shapeURI, packageName } = this.parseShape(shape);
@@ -450,7 +458,8 @@ export class LincdServerProxy {
       headers,
       setLoaded,
       overwriteData,
-      rejectOnError
+      rejectOnError,
+      retry
     );
   }
 
@@ -602,7 +611,8 @@ export class LincdServerProxy {
     headers?,
     setLoaded: boolean = false,
     overwriteData: boolean = false,
-    rejectOnError: boolean = false
+    rejectOnError: boolean = false,
+    retry: boolean = true
   ) {
     return this.fetchWithAuth(url, () => ({
       method: 'POST',
@@ -612,7 +622,7 @@ export class LincdServerProxy {
         headers || {}
       ),
       body,
-    }))
+    }), retry ? undefined : 0)
       .then(async (res) => {
         if (res.ok) {
           // Read the body ONCE, as text, and parse that. `res.json()` consumes
@@ -623,10 +633,19 @@ export class LincdServerProxy {
           const text = await res.text();
           try {
             // The server writes responses with JSONWriter.
-            return JSONParser.parse(text);
+            return JSONParser.parse(text, { typedLiterals: true });
           } catch (err) {
             console.warn('Could not parse JSON from response: ', err);
             console.warn('Response text: ', text);
+            // The server always answers JSON, `null` for nothing: this is a lost answer (a 204 is
+            // one without a body)
+            if (rejectOnError && res.status !== 204) {
+              throw new ServerCallError(
+                res.status,
+                `The server's answer cannot be read: ${text ? 'it is not JSON' : 'it is empty'}`,
+                { cause: err }
+              );
+            }
             return undefined;
           }
         } else {
@@ -682,12 +701,14 @@ export class LincdServerProxy {
    */
   private async toServerCallError(res: Response): Promise<ServerCallError> {
     let message: string;
+    let code: string;
     try {
       const text = await res.text();
       try {
         const json = JSON.parse(text);
         if (json && typeof json.error === 'string') {
           message = json.error;
+          if (typeof json.code === 'string') code = json.code;
         }
       } catch {
         // not JSON, fall back to the status text
@@ -697,7 +718,8 @@ export class LincdServerProxy {
     }
     return new ServerCallError(
       res.status,
-      message || res.statusText || `Server call failed with status ${res.status}`
+      message || res.statusText || `Server call failed with status ${res.status}`,
+      { detail: message, code }
     );
   }
 

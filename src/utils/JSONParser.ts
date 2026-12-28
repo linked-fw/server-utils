@@ -1,7 +1,7 @@
 /**
  * Simplified JSONParser for @_linked/core.
  *
- * Handles: Shape instances, Shape classes, Date, ShapeSet, CoreSet, Map,
+ * Handles: Shape instances, Shape classes, Date, TypedLiteral, ShapeSet, CoreSet, Map,
  * plain objects/arrays, and primitives.
  *
  * All graph-model types (Graph, NamedNode, BlankNode, Literal, Quad, QuadSet,
@@ -11,6 +11,8 @@
 import { Shape } from '@_linked/core/shapes/Shape';
 import { ShapeSet } from '@_linked/core/collections/ShapeSet';
 import { CoreSet } from '@_linked/core/collections/CoreSet';
+import { isTypedLiteralJSON } from '@_linked/core/extensions/TypedLiteral';
+import { typedLiteralValue } from '@_linked/core/extensions/queryExtensions';
 import { getShapeClass } from '@_linked/core/utils/ShapeClass';
 import { ServerCallError } from './ServerCallError.js';
 
@@ -28,6 +30,12 @@ export type ShapeClassRevival = 'allow' | 'warn' | 'reject';
 
 export interface JSONParserOptions {
   shapeClasses?: ShapeClassRevival;
+  /**
+   * Revive `{"@value", "@type"}` into a `TypedLiteral` (the class a query extension registered for
+   * the datatype, when there is one). For reading an answer only. Off by default: a query among the
+   * arguments of a call writes its literals the same way, and has to stay plain JSON.
+   */
+  typedLiterals?: boolean;
 }
 
 const warnedShapeClasses = new Set<string>();
@@ -50,10 +58,10 @@ export class JSONParser {
    * prototype rather than add a property.
    */
   static parseObject<T>(object: any, options?: JSONParserOptions): T {
-    return this.parseInternal(object, options?.shapeClasses ?? 'allow') as T;
+    return this.parseInternal(object, options ?? {}) as T;
   }
 
-  private static parseInternal(object: any, sc: ShapeClassRevival): any {
+  private static parseInternal(object: any, options: JSONParserOptions): any {
     if (
       object === null ||
       object === undefined ||
@@ -65,7 +73,7 @@ export class JSONParser {
     }
 
     if (Array.isArray(object)) {
-      return object.map((item) => this.parseInternal(item, sc));
+      return object.map((item) => this.parseInternal(item, options));
     }
 
     if (typeof object !== 'object') {
@@ -76,13 +84,13 @@ export class JSONParser {
     if ('__type' in object) {
       const type = object.__type;
       if (type === 'ss') {
-        return this.createShapeSet(object, sc);
+        return this.createShapeSet(object, options);
       }
       if (type === 'cs') {
-        return this.createCoreSet(object, sc);
+        return this.createCoreSet(object, options);
       }
       if (type === 'cm') {
-        return this.createCoreMap(object, sc);
+        return this.createCoreMap(object, options);
       }
     }
 
@@ -93,10 +101,10 @@ export class JSONParser {
 
     // Shape class: {__sc: nodeShapeURI}
     if ('__sc' in object) {
-      if (sc === 'reject') {
+      if (options.shapeClasses === 'reject') {
         throw new ServerCallError(400, 'Shape class arguments are not accepted');
       }
-      if (sc === 'warn') {
+      if (options.shapeClasses === 'warn') {
         const key = String(object.__sc);
         if (!warnedShapeClasses.has(key)) {
           warnedShapeClasses.add(key);
@@ -114,9 +122,19 @@ export class JSONParser {
       return new Date(object.__dt);
     }
 
+    // Literal of another datatype: {"@value": lexical form, "@type": datatype IRI}
+    if (
+      options.typedLiterals &&
+      isTypedLiteralJSON(object) &&
+      typeof object['@value'] === 'string' &&
+      typeof object['@type'] === 'string'
+    ) {
+      return typedLiteralValue(object['@value'], object['@type']);
+    }
+
     // Legacy wrapper — just unwrap
     if ('__n' in object) {
-      return this.parseInternal(object.__n, sc);
+      return this.parseInternal(object.__n, options);
     }
 
     // Plain object — recursively parse values
@@ -124,7 +142,7 @@ export class JSONParser {
     for (const key in object) {
       if (key === '__proto__') continue;
       if (Object.prototype.hasOwnProperty.call(object, key)) {
-        result[key] = this.parseInternal(object[key], sc);
+        result[key] = this.parseInternal(object[key], options);
       }
     }
     return result;
@@ -157,10 +175,10 @@ export class JSONParser {
   private static createShapeSet(object: {
     __type: string;
     entries: any[];
-  }, sc: ShapeClassRevival): ShapeSet<Shape> {
+  }, options: JSONParserOptions): ShapeSet<Shape> {
     const set = new ShapeSet<Shape>();
     for (const entry of object.entries) {
-      set.add(this.parseInternal(entry, sc));
+      set.add(this.parseInternal(entry, options));
     }
     return set;
   }
@@ -168,10 +186,10 @@ export class JSONParser {
   private static createCoreSet(object: {
     __type: string;
     entries: any[];
-  }, sc: ShapeClassRevival): CoreSet<any> {
+  }, options: JSONParserOptions): CoreSet<any> {
     const set = new CoreSet<any>();
     for (const entry of object.entries) {
-      set.add(this.parseInternal(entry, sc));
+      set.add(this.parseInternal(entry, options));
     }
     return set;
   }
@@ -179,11 +197,11 @@ export class JSONParser {
   private static createCoreMap(object: {
     __type: string;
     entries: any[];
-  }, sc: ShapeClassRevival): Map<any, any> {
+  }, options: JSONParserOptions): Map<any, any> {
     const map = new Map<any, any>();
     for (const entry of object.entries) {
       const [key, value] = entry;
-      map.set(this.parseInternal(key, sc), this.parseInternal(value, sc));
+      map.set(this.parseInternal(key, options), this.parseInternal(value, options));
     }
     return map;
   }
