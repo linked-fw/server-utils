@@ -1,7 +1,7 @@
 /**
  * Simplified JSONWriter for @_linked/core.
  *
- * Handles: Shape instances, Shape classes, Date, ShapeSet, CoreSet, Map,
+ * Handles: Shape instances, Shape classes, Date, TypedLiteral, ShapeSet, CoreSet, Map,
  * plain objects/arrays, and primitives.
  *
  * All graph-model types (Graph, NamedNode, BlankNode, Literal, Quad, QuadSet,
@@ -11,6 +11,7 @@
 import { Shape } from '@_linked/core/shapes/Shape';
 import { ShapeSet } from '@_linked/core/collections/ShapeSet';
 import { CoreSet } from '@_linked/core/collections/CoreSet';
+import { isTypedLiteral } from '@_linked/core/extensions/TypedLiteral';
 import { isLinkedInstance, linkedErrorBrand } from '@_linked/core/utils/linkedError';
 
 const SHAPE_BRAND = linkedErrorBrand('@_linked/core', 'Shape');
@@ -53,6 +54,11 @@ export class JSONWriter {
 
     if (object instanceof Date) {
       return { __dt: object.toISOString() };
+    }
+
+    // {"@value", "@type"}, as in DSL-JSON
+    if (isTypedLiteral(object)) {
+      return object.toJSON();
     }
 
     if (isLinkedInstance(object, Shape)) {

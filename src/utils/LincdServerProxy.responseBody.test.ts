@@ -17,6 +17,16 @@ jest.mock(
   { virtual: true }
 );
 jest.mock(
+  '@_linked/core/extensions/TypedLiteral',
+  () => ({ isTypedLiteralJSON: () => false }),
+  { virtual: true }
+);
+jest.mock(
+  '@_linked/core/extensions/queryExtensions',
+  () => ({ typedLiteralValue: () => null }),
+  { virtual: true }
+);
+jest.mock(
   '@_linked/core/utils/ShapeClass',
   () => ({ getShapeClass: () => null }),
   { virtual: true }

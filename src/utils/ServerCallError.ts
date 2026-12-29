@@ -13,11 +13,24 @@ import { brandLinkedError, isLinkedError } from '@_linked/core/utils/linkedError
 
 export class ServerCallError extends Error {
   readonly status: number;
+  /** The server's `code` for this refusal, when it sent one with its `{error}`. */
+  readonly code?: string;
+  /**
+   * The server's own `{error}` message; absent when the answer had none, such as a gateway's. Core's
+   * `isOutcomeUnknown` reads it: a write that failed with a 5xx without it may have been carried out.
+   */
+  readonly detail?: string;
 
-  constructor(status: number, message: string, options?: { cause?: unknown }) {
+  constructor(
+    status: number,
+    message: string,
+    options?: { cause?: unknown; code?: string; detail?: string }
+  ) {
     super(message);
     this.name = 'ServerCallError';
     this.status = status;
+    if (options?.code !== undefined) this.code = options.code;
+    if (options?.detail !== undefined) this.detail = options.detail;
     if (options && 'cause' in options) {
       (this as any).cause = options.cause;
     }

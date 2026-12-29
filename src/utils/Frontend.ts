@@ -12,7 +12,7 @@ export async function initFrontend(): Promise<void> {
   const requestJson = document.getElementById('request-json')?.innerText;
   if (requestJson) {
     try {
-      const parsed = JSONParser.parse(requestJson);
+      const parsed = JSONParser.parse(requestJson, { typedLiterals: true });
       setRequestData(parsed);
     } catch (e) {
       console.error('Error parsing request-json:', e);

@@ -72,6 +72,18 @@ Server.setAuthHandler({
 
 `callCustomShapeMethod` sends the default headers, except `Content-Type` (its body is often `FormData`, which needs the browser to set the boundary). Headers passed to it win. Its body is sent again on a retry, so use a body that can be (a string, `FormData`, a `Blob`), not a stream.
 
+## Lost answers and retries
+
+With `rejectOnError` a failed call rejects with a `ServerCallError`: its `status`, the server's `code`, and its own message as `detail` when it sent them. A 200 whose body is empty or not JSON rejects too. `isOutcomeUnknown(err)` from `@_linked/core` says whether a write may have been carried out all the same.
+
+Over HTTP a call is sent up to 3 times when the connection fails or the answer is 502, 503 or 504, and the first one may have run. Send a call that must not run twice with `retry: false`:
+
+```ts
+await Server.call(packageName, { method: 'charge', rejectOnError: true, retry: false }, order);
+```
+
+A `TypedLiteral` (a literal of a datatype JavaScript has no value for) in an answer arrives as one. In the arguments of a call it arrives as plain JSON, `{"@value", "@type"}`.
+
 ## Which provider methods a client may call
 
 A provider method is reachable over `/call/...` only when it is declared. TypeScript `private` and `protected` do not exist at runtime, so the declaration is what decides. There are three declarations, all in `@_linked/server-utils/utils/callable` (no server imports, safe to load on the client):

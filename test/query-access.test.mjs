@@ -5,6 +5,7 @@ import {
   addNodeShapeToShapeClass,
   getNodeShape,
   registerNodeShape,
+  withShapeCatalog,
 } from '@_linked/core/utils/ShapeClass';
 import { Shape } from '@_linked/core/shapes/Shape';
 import { ShapeCatalog } from '@_linked/core/utils/ShapeCatalog';
@@ -654,5 +655,81 @@ describe('graph queries', () => {
     assert.equal(getStoreAccess(store).graph, 'none');
     assert.throws(() => withAccess(store, { graph: 'session' }), TypeError);
     assert.throws(() => withAccess(store, { graph: true }), TypeError);
+  });
+});
+
+describe('collectQueryTargets reads the shapes of the active catalog', () => {
+  const Order = NS + 'Order';
+  const order = (valueShape) => ({
+    id: Order,
+    targetClass: { id: Cls('Order') },
+    propertyShapes: [{ id: Order + '/to', label: 'to', path: { id: 'http://ex/to' }, ...(valueShape ? { valueShape: { id: valueShape } } : {}) }],
+  });
+  const holder = (id) => ({ id, targetClass: { id: Cls(id.split('/').pop()) }, propertyShapes: [] });
+  const select = { kind: 'select', shape: Order, projection: [{ property: Order + '/to' }] };
+  const targetsIn = (catalog) => [...withShapeCatalog(catalog, () => collectQueryTargets(select)).shapes].sort();
+
+  it('whichever catalog was read before', () => {
+    const plain = ShapeCatalog.from([order()]);
+    const toAddress = ShapeCatalog.from([order(NS + 'Address'), holder(NS + 'Address')]);
+    const toCompany = ShapeCatalog.from([order(NS + 'Company'), holder(NS + 'Company')]);
+    for (let round = 0; round < 2; round++) {
+      assert.deepEqual([...collectQueryTargets(select).shapes], [Order]);
+      assert.deepEqual(targetsIn(plain), [Order]);
+      assert.deepEqual(targetsIn(toAddress), [NS + 'Address', Order]);
+      assert.deepEqual(targetsIn(toCompany), [NS + 'Company', Order]);
+    }
+  });
+});
+
+describe('checkQueryAccess with shapes only the catalog of the query has', () => {
+  // As the shapes of another app: the global registry knows none of them.
+  const Base = NS + 'CatalogBase';
+  const Hidden = NS + 'CatalogHidden';
+  const Order = NS + 'CatalogOrder';
+  const node = (id, propertyShapes, extra = {}) => ({ id, targetClass: { id: Cls(id.split('/').pop()) }, propertyShapes, ...extra });
+  const catalogOfApp = () =>
+    ShapeCatalog.from([
+      node(Base, [{ id: Base + '/name', label: 'name', path: { id: 'http://ex/name' } }]),
+      node(Hidden, [], { extends: { id: Base } }),
+      node(Order, [{ id: Order + '/to', label: 'to', path: { id: 'http://ex/to' }, valueShape: { id: Hidden } }]),
+    ]);
+  const inCatalog = (ir, catalog) => Object.defineProperty({ ...ir }, 'catalog', { value: catalog, enumerable: false });
+  // Order.select(o => o.to.name): the hidden shape is only the value shape of `to`.
+  const nested = {
+    kind: 'select',
+    root: { kind: 'shape_scan', shape: Order, alias: 'a0' },
+    patterns: [{ kind: 'traverse', from: 'a0', to: 'a1', property: Order + '/to' }],
+    projection: [{ alias: 'a2', expression: { kind: 'property_expr', sourceAlias: 'a1', property: Base + '/name' } }],
+  };
+  const link = { kind: 'update', shape: Order, id: 'http://ex/o1', data: { shape: Order, fields: [{ property: Order + '/to', value: { id: 'http://ex/h1' } }] } };
+
+  it('gives the rule every shape the query touches, also on the first check', async () => {
+    quiet();
+    const seen = [];
+    const rule = ({ shapes }) => (seen.push([...shapes].sort()), !shapes.has(Hidden));
+    withAccess(appStore, { read: rule, write: rule });
+    const catalog = catalogOfApp();
+    assert.equal(await statusOf(check(signedIn, inCatalog(nested, catalog))), 403);
+    assert.equal(await statusOf(check(signedIn, inCatalog(link, catalog), 'update')), 403);
+    assert.deepEqual(seen, [[Base, Hidden, Order], [Hidden, Order]]);
+    assert.equal(await statusOf(check(signedIn, inCatalog(scan(Order), catalog))), 'ok');
+  });
+
+  it('refuses a property no shape has, whatever the rule: nothing says what it touches', async () => {
+    const warnings = quiet();
+    let asked = 0;
+    withAccess(appStore, { read: () => (asked++, true), write: () => (asked++, true) });
+    const catalog = catalogOfApp();
+    const stray = { ...scan(Order), projection: [{ alias: 'a1', expression: { kind: 'property_expr', sourceAlias: 'a0', property: 'http://ex/token' } }] };
+    assert.equal(await statusOf(check(signedIn, inCatalog(stray, catalog))), 403);
+    assert.equal(await statusOf(check(http({}), inCatalog(stray, catalog))), 401);
+    const write = { ...link, data: { shape: Order, fields: [{ property: 'http://ex/token', value: 'x' }] } };
+    assert.equal(await statusOf(check(signedIn, inCatalog(write, catalog), 'update')), 403);
+    assert.equal(asked, 0);
+    assert.match(warnings[0], /no shape has the property http:\/\/ex\/token/);
+    // The same query without the catalog: its shapes are then the global registry's.
+    assert.equal(await statusOf(check(signedIn, nested)), 403);
+    assert.equal(await statusOf(check(signedIn, inCatalog(nested, catalog))), 'ok');
   });
 });

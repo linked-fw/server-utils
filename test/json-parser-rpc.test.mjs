@@ -2,6 +2,10 @@
 import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { JSONParser } from '../lib/esm/utils/JSONParser.js';
+import { JSONWriter } from '../lib/esm/utils/JSONWriter.js';
+import { TypedLiteral } from '@_linked/core/extensions/TypedLiteral';
+import { registerQueryExtension } from '@_linked/core/extensions/queryExtensions';
+import { ExpressionNode } from '@_linked/core/expressions/ExpressionNode';
 import { ServerCallError } from '../lib/esm/utils/ServerCallError.js';
 
 const originalWarn = console.warn;
@@ -56,5 +60,36 @@ describe('JSONParser on the RPC path', () => {
     console.warn = () => {};
     const parsed = JSONParser.parseObject({ v: { __sc: 'http://x/Unknown' } });
     assert.equal(typeof parsed.v, 'function');
+  });
+});
+
+describe('literals of another datatype', () => {
+  const CODE = 'http://ex/Code';
+  const plain = { '@value': 'A-1', '@type': CODE };
+
+  it('are written as in DSL-JSON, and read back when an answer is read', () => {
+    const json = JSONWriter.stringify([{ code: new TypedLiteral('A-1', CODE), all: [new TypedLiteral('B', CODE)], on: new Date(0) }]);
+    assert.deepEqual(JSON.parse(json)[0].code, plain);
+    const [row] = JSONParser.parse(json, { typedLiterals: true });
+    assert.ok(row.code instanceof TypedLiteral);
+    assert.ok(row.code.sameTerm(new TypedLiteral('A-1', CODE)));
+    assert.ok(row.all[0] instanceof TypedLiteral);
+    assert.ok(row.on instanceof Date);
+  });
+
+  it('become the value of the extension that has the datatype', () => {
+    class Geo extends TypedLiteral {}
+    registerQueryExtension({ name: 'rpcgeo', datatypes: [{ datatype: 'http://ex/geo', parse: (l, d) => new Geo(l, d), expression: ExpressionNode }] });
+    assert.ok(JSONParser.parseObject({ '@value': 'x', '@type': 'http://ex/geo' }, { typedLiterals: true }) instanceof Geo);
+  });
+
+  it('stay plain JSON by default: the arguments of a call may hold a query', () => {
+    const query = { where: { code: plain } };
+    assert.deepEqual(JSONParser.parseObject({ args: [query] }, { shapeClasses: 'reject' }), { args: [query] });
+  });
+
+  it('are left alone when they are not two strings', () => {
+    const odd = { '@value': 1, '@type': CODE };
+    assert.deepEqual(JSONParser.parseObject(odd, { typedLiterals: true }), odd);
   });
 });
