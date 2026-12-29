@@ -1,5 +1,34 @@
 # @\_linked/server-utils
 
+## 3.0.0
+
+### Major Changes
+
+- [#143](https://github.com/linked-fw/server-utils/pull/143) [`c1d559c`](https://github.com/linked-fw/server-utils/commit/c1d559c889e5ac81f9edaee323b50a16c2c3bb0d) Thanks [@flyon](https://github.com/flyon)! - Works with `@_linked/core` 5 (`^5.5.0`). Read core's changelog for 4.0.0 to 5.5.0 before you upgrade: queries, shape IRIs and transactions change there. Upgrade every `@_linked` package together, so an app holds one copy of core.
+  
+  - **Literals of another datatype** keep it. `JSONWriter` writes a `TypedLiteral` as `{"@value", "@type"}`, and `Server.call`, `callCustomShapeMethod` and `initFrontend` read it back, as the value of the query extension that has the datatype when there is one. `JSONParser` does so with the new option `typedLiterals: true` only: the arguments of a call may hold a query, which stays plain JSON.
+  - **Breaking: the access rules are stricter.** A query must satisfy the rule of every store whose nodes it reads or links to, `Shape.match(…)` included; some queries that were let through are refused (403, or 401 without a session). The inherited properties of a shape stay under its own rule. A kind of pattern or expression this version does not know is refused too.
+  - **Breaking:** a query whose sort direction, limit, offset or operator is not a valid one is refused (400), whoever sends it.
+  - The rule asked is always that of the store core runs the query on, also for a shape that is only data (a shape of a catalog).
+  - **Breaking: with `rejectOnError`, a 200 whose body is empty or not JSON rejects** with a `ServerCallError`. It resolved `undefined`, so a lost answer passed for "nothing found" or "done". A 204 still resolves `undefined`.
+  - `ServerCallError` has the server's `code` and its own message as `detail`, when it sent them. With them, core's `isOutcomeUnknown(err)` tells a refusal from an answer that got lost.
+  - `Server.call(pkg, {method, retry: false})` sends the request once. By default it is sent up to 3 times on a failed connection, a 502, 503 or 504, which can run a write twice.
+  - For code that decides access itself: `collectQueryTargets` also returns `reachedShapes`, `propertyReads` and `unknownKinds`, and `deciderShapes` needs the first two.
+
+- [#143](https://github.com/linked-fw/server-utils/pull/143) [`c1d559c`](https://github.com/linked-fw/server-utils/commit/c1d559c889e5ac81f9edaee323b50a16c2c3bb0d) Thanks [@flyon](https://github.com/flyon)! - **Breaking:** what a mutation reads must also satisfy the `read` rule of its store: the nodes in its condition (`.where(…)`, `deleteWhere`), and those its computed values are read from. It was checked against `write` alone. A store with `read: 'none'` and `write: 'session'` now refuses such mutations (403); one that only writes values, links or deletes by id is allowed as before. A `read` function is asked with the operation `select`.
+
+### Minor Changes
+
+- [#143](https://github.com/linked-fw/server-utils/pull/143) [`c1d559c`](https://github.com/linked-fw/server-utils/commit/c1d559c889e5ac81f9edaee323b50a16c2c3bb0d) Thanks [@flyon](https://github.com/flyon)! - The access rules cover paths of a query context, or of any node named by its id, of `@_linked/core` 5.5 (`^5.5.0`): `{"@id": "<iri>", "@path": "bestFriend.name"}`. The shape the node is read as decides, and so does every shape further on the path, wherever the path stands in the query. An inherited property stays under the rule of that shape, as on any other path.
+
+### Patch Changes
+
+- [#143](https://github.com/linked-fw/server-utils/pull/143) [`c1d559c`](https://github.com/linked-fw/server-utils/commit/c1d559c889e5ac81f9edaee323b50a16c2c3bb0d) Thanks [@flyon](https://github.com/flyon)! - The access rules of the generic query plane are checked with the shapes of the query's own shape catalog.
+  
+  - `collectQueryTargets` reads the shapes of the active shape catalog. It kept one index of property shapes for the whole process, so in a server that serves several shape catalogs, a query could be checked with the shapes of a catalog read before it.
+  - `checkQueryAccess` collects what a query touches in the catalog the query was lowered in. A shape only that catalog has was not given to the store's rule, and a query that reaches it through a property was admitted.
+  - `checkQueryAccess` refuses a query with a property that no shape in reach has (403, or 401 without a session): such an id runs as a plain predicate, and nothing says which shapes it touches. `collectQueryTargets` returns these as `unknownProperties`, for a caller that decides access itself.
+
 ## 2.1.2
 
 ### Patch Changes
